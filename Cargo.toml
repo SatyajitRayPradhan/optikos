@@ -1,0 +1,10 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/optikos-core",
+    "crates/optikos-win",
+    "crates/optikos-linux",
+    "crates/optikos-mac",
+    "crates/optikos-ffi",
+    "crates/optikos-cli",
+]
