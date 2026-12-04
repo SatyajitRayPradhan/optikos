@@ -1,6 +1,24 @@
 [package]
 name = "optikos-cli"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "optikos"
+path = "src/main.rs"
 
 [dependencies]
+optikos-core = { path = "../optikos-core" }
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+optikos-win = { path = "../optikos-win" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+optikos-linux = { path = "../optikos-linux" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+optikos-mac = { path = "../optikos-mac" }

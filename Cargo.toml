@@ -8,3 +8,28 @@ members = [
     "crates/optikos-ffi",
     "crates/optikos-cli",
 ]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["Satyajit Ray Pradhan <BareMetal OÜ>"]
+description = "Cross-OS deterministic UI perception and actuation engine for AI agents"
+license = "Apache-2.0"
+repository = "https://github.com/SatyajitRayPradhan/optikos"
+homepage = "https://www.baremetalsystems.com"
+readme = "README.md"
+keywords = ["accessibility", "ui-automation", "ai-agents", "mcp", "screen-reader"]
+categories = ["accessibility", "os", "api-bindings"]
+
+[workspace.dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Accessibility",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_HiDpi",
+] }
+cbindgen = "0.29.4"
