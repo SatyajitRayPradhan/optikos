@@ -1,0 +1,429 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
+
+use optikos_core::capabilities::Capabilities;
+use optikos_core::error::{OptikosError, OptikosResult};
+use optikos_core::node::{
+    ContentProvenance, NodeValue, PlatformMeta, UiNode, REDACTED_VALUE,
+};
+use optikos_core::role::Role;
+use optikos_core::snapshot::{CaptureStats, SnapshotOptions};
+use windows::core::BSTR;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::System::Com::SAFEARRAY;
+use windows::Win32::UI::Accessibility::{
+    IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
+    IUIAutomationLegacyIAccessiblePattern, IUIAutomationTextPattern, TreeScope,
+    TreeScope_Children, TreeScope_Element, UIA_AcceleratorKeyPropertyId,
+    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId,
+    UIA_ControlTypePropertyId, UIA_CONTROLTYPE_ID, UIA_ExpandCollapsePatternId,
+    UIA_HasKeyboardFocusPropertyId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
+    UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId,
+    UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId,
+    UIA_RangeValuePatternId, UIA_RuntimeIdPropertyId, UIA_ScrollItemPatternId,
+    UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_TextPatternId, UIA_TogglePatternId,
+    UIA_ValuePatternId, UIA_VirtualizedItemPatternId,
+};
+
+use crate::dpi::{rect_to_bounding_box, scale_factor_for_window};
+use crate::uia_map::{
+    extract_cached_patterns, map_control_type_to_role, native_control_type_name,
+};
+
+/// Bounded ring-buffer cache of live `IUIAutomationElement` COM handles keyed by
+/// `(snapshot_id, ref_id)` and `stable_hash` (SPEC §5.4).
+#[derive(Debug)]
+pub struct WinHandleCache {
+    max_snapshots: usize,
+    snapshot_order: VecDeque<u64>,
+    by_ref: HashMap<(u64, u32), IUIAutomationElement>,
+    by_hash: HashMap<u64, IUIAutomationElement>,
+}
+
+impl Default for WinHandleCache {
+    fn default() -> Self {
+        Self::new(3)
+    }
+}
+
+impl WinHandleCache {
+    #[must_use]
+    pub fn new(max_snapshots: usize) -> Self {
+        Self {
+            max_snapshots: max_snapshots.clamp(1, 16),
+            snapshot_order: VecDeque::new(),
+            by_ref: HashMap::new(),
+            by_hash: HashMap::new(),
+        }
+    }
+
+    pub fn insert_snapshot_handles(
+        &mut self,
+        snapshot_id: u64,
+        handles: Vec<(u32, u64, IUIAutomationElement)>,
+    ) {
+        if self.snapshot_order.len() >= self.max_snapshots {
+            if let Some(evicted_id) = self.snapshot_order.pop_front() {
+                self.by_ref.retain(|(sid, _), _| *sid != evicted_id);
+            }
+        }
+        self.snapshot_order.push_back(snapshot_id);
+
+        for (ref_id, stable_hash, elem) in handles {
+            self.by_ref.insert((snapshot_id, ref_id), elem.clone());
+            self.by_hash.insert(stable_hash, elem);
+        }
+    }
+
+    #[must_use]
+    pub fn get_by_ref(&self, snapshot_id: u64, ref_id: u32) -> Option<IUIAutomationElement> {
+        self.by_ref.get(&(snapshot_id, ref_id)).cloned()
+    }
+
+    #[must_use]
+    pub fn get_latest_by_ref(&self, ref_id: u32) -> Option<(u64, IUIAutomationElement)> {
+        let latest = *self.snapshot_order.back()?;
+        self.by_ref
+            .get(&(latest, ref_id))
+            .cloned()
+            .map(|el| (latest, el))
+    }
+
+    #[must_use]
+    pub fn get_by_hash(&self, stable_hash: u64) -> Option<IUIAutomationElement> {
+        self.by_hash.get(&stable_hash).cloned()
+    }
+
+    pub fn clear(&mut self) {
+        self.snapshot_order.clear();
+        self.by_ref.clear();
+        self.by_hash.clear();
+    }
+}
+
+/// Builds a single `IUIAutomationCacheRequest` that prefetches all core properties,
+/// supported patterns, and direct children in a single cross-process RPC call (SPEC §4.2.A, §10.1.A).
+pub fn build_tree_cache_request(
+    uia: &IUIAutomation,
+) -> OptikosResult<IUIAutomationCacheRequest> {
+    let req = unsafe { uia.CreateCacheRequest() }
+        .map_err(|e| OptikosError::Driver(format!("CreateCacheRequest failed: {e}")))?;
+
+    unsafe {
+        let scope = TreeScope(TreeScope_Element.0 | TreeScope_Children.0);
+        req.SetTreeScope(scope)
+            .map_err(|e| OptikosError::Driver(format!("SetTreeScope failed: {e}")))?;
+
+        let props = [
+            UIA_ControlTypePropertyId,
+            UIA_NamePropertyId,
+            UIA_AutomationIdPropertyId,
+            UIA_ClassNamePropertyId,
+            UIA_HelpTextPropertyId,
+            UIA_AcceleratorKeyPropertyId,
+            UIA_BoundingRectanglePropertyId,
+            UIA_IsEnabledPropertyId,
+            UIA_IsOffscreenPropertyId,
+            UIA_IsKeyboardFocusablePropertyId,
+            UIA_HasKeyboardFocusPropertyId,
+            UIA_IsPasswordPropertyId,
+            UIA_RuntimeIdPropertyId,
+        ];
+        for prop in props {
+            let _ = req.AddProperty(prop);
+        }
+
+        let patterns = [
+            UIA_InvokePatternId,
+            UIA_TogglePatternId,
+            UIA_SelectionItemPatternId,
+            UIA_ExpandCollapsePatternId,
+            UIA_ValuePatternId,
+            UIA_RangeValuePatternId,
+            UIA_ScrollPatternId,
+            UIA_ScrollItemPatternId,
+            UIA_VirtualizedItemPatternId,
+            UIA_LegacyIAccessiblePatternId,
+            UIA_TextPatternId,
+        ];
+        for pat in patterns {
+            let _ = req.AddPattern(pat);
+        }
+    }
+
+    Ok(req)
+}
+
+/// Extracted raw tree node paired with its native COM `IUIAutomationElement` handle.
+#[derive(Debug)]
+pub struct RawWinNode {
+    pub node: UiNode,
+    pub element: IUIAutomationElement,
+    pub children: Vec<RawWinNode>,
+}
+
+impl RawWinNode {
+    /// Converts `RawWinNode` into a pure `optikos_core::node::UiNode` tree while collecting
+    /// `(temp_ref_id, IUIAutomationElement)` pairs for post-pruning handle binding.
+    pub fn into_ui_node(self, element_map: &mut HashMap<usize, IUIAutomationElement>) -> UiNode {
+        let key = self.node.ref_id as usize;
+        element_map.insert(key, self.element);
+
+        let mut node = self.node;
+        node.children = self
+            .children
+            .into_iter()
+            .map(|c| c.into_ui_node(element_map))
+            .collect();
+        node
+    }
+}
+
+/// Traversal context enforcing cycle detection, depth limits, node limits, and wall-clock budget.
+pub struct TraversalContext<'a> {
+    pub cache_request: &'a IUIAutomationCacheRequest,
+    pub options: &'a SnapshotOptions,
+    pub scale_factor: f32,
+    pub deadline: Instant,
+    pub visited_runtime_ids: HashSet<Vec<i32>>,
+    pub stats: &'a mut CaptureStats,
+    pub next_temp_id: u32,
+}
+
+/// Walks a top-level `HWND` root using batched `BuildUpdatedCache` calls (SPEC §4.2, §10.1.A).
+pub fn extract_window_tree(
+    uia: &IUIAutomation,
+    hwnd: HWND,
+    options: &SnapshotOptions,
+    stats: &mut CaptureStats,
+) -> OptikosResult<Option<RawWinNode>> {
+    let cache_request = build_tree_cache_request(uia)?;
+    let root_elem = unsafe { uia.ElementFromHandleBuildCache(hwnd, &cache_request) }
+        .map_err(|e| OptikosError::Driver(format!("ElementFromHandleBuildCache failed: {e}")))?;
+
+    let scale_factor = scale_factor_for_window(hwnd);
+    let mut ctx = TraversalContext {
+        cache_request: &cache_request,
+        options,
+        scale_factor,
+        deadline: Instant::now() + Duration::from_millis(options.timeout_ms),
+        visited_runtime_ids: HashSet::new(),
+        stats,
+        next_temp_id: 1,
+    };
+
+    Ok(walk_cached_element(&root_elem, 0, false, &mut ctx))
+}
+
+fn walk_cached_element(
+    elem: &IUIAutomationElement,
+    depth: u32,
+    in_untrusted_doc: bool,
+    ctx: &mut TraversalContext<'_>,
+) -> Option<RawWinNode> {
+    if Instant::now() >= ctx.deadline {
+        ctx.stats.truncated_by_depth_or_budget = true;
+        return None;
+    }
+    if ctx.stats.raw_nodes_visited >= ctx.options.max_nodes.saturating_mul(4) {
+        ctx.stats.truncated_by_depth_or_budget = true;
+        return None;
+    }
+
+    // Cycle detection via UIA RuntimeId
+    if let Some(rt_id) = read_runtime_id(elem) {
+        if !rt_id.is_empty() && !ctx.visited_runtime_ids.insert(rt_id) {
+            return None;
+        }
+    }
+
+    ctx.stats.raw_nodes_visited = ctx.stats.raw_nodes_visited.saturating_add(1);
+
+    let control_type = unsafe { elem.CachedControlType() }.unwrap_or(UIA_CONTROLTYPE_ID(0));
+    let is_multiline = unsafe { elem.GetCachedPattern(UIA_TextPatternId) }.is_ok()
+        && control_type.0 == 50004; // UIA_EditControlTypeId
+
+    let role = map_control_type_to_role(control_type, is_multiline);
+    let is_untrusted = in_untrusted_doc || role == Role::Document;
+
+    let is_enabled = unsafe { elem.CachedIsEnabled() }.is_ok_and(|b| b.as_bool());
+    let is_offscreen = unsafe { elem.CachedIsOffscreen() }.is_ok_and(|b| b.as_bool());
+    let is_focusable = unsafe { elem.CachedIsKeyboardFocusable() }.is_ok_and(|b| b.as_bool());
+    let has_focus = unsafe { elem.CachedHasKeyboardFocus() }.is_ok_and(|b| b.as_bool());
+    let is_password = unsafe { elem.CachedIsPassword() }.is_ok_and(|b| b.as_bool());
+
+    let mut extracted = extract_cached_patterns(
+        elem,
+        role,
+        is_enabled,
+        is_offscreen,
+        is_focusable,
+        has_focus,
+        is_password,
+    );
+
+    let mut name = read_cached_bstr(|| unsafe { elem.CachedName() });
+    let mut description = read_cached_bstr(|| unsafe { elem.CachedHelpText() });
+    let shortcut = read_cached_bstr(|| unsafe { elem.CachedAcceleratorKey() });
+    let automation_id = read_cached_bstr(|| unsafe { elem.CachedAutomationId() });
+    let class_name = read_cached_bstr(|| unsafe { elem.CachedClassName() });
+
+    // Legacy MSAA fallback for older Win32 controls lacking native UIA properties (SPEC §10.1.A)
+    if name.is_none() || extracted.capabilities.is_empty() {
+        if let Ok(legacy) = unsafe {
+            elem.GetCachedPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                UIA_LegacyIAccessiblePatternId,
+            )
+        } {
+            if name.is_none() {
+                name = read_cached_bstr(|| unsafe { legacy.CachedName() });
+            }
+            if description.is_none() {
+                description = read_cached_bstr(|| unsafe { legacy.CachedDescription() });
+            }
+            if let Ok(def_action) = unsafe { legacy.CachedDefaultAction() } {
+                let act_str = String::try_from(&def_action).unwrap_or_default();
+                if !act_str.is_empty() {
+                    extracted.capabilities.insert(Capabilities::CLICKABLE);
+                }
+            }
+            if extracted.value.is_none() {
+                if is_password {
+                    extracted.value = Some(NodeValue::text(REDACTED_VALUE));
+                } else if let Some(legacy_val) = read_cached_bstr(|| unsafe { legacy.CachedValue() })
+                {
+                    if !legacy_val.is_empty() {
+                        extracted.value = Some(NodeValue::text(legacy_val));
+                    }
+                }
+            }
+        }
+    }
+
+    // Read multiline TextPattern content if ValuePattern wasn't populated
+    if extracted.value.is_none() && !is_password {
+        if let Ok(text_pat) =
+            unsafe { elem.GetCachedPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
+        {
+            if let Ok(doc_range) = unsafe { text_pat.DocumentRange() } {
+                if let Ok(bstr) = unsafe { doc_range.GetText(4096) } {
+                    let txt = String::try_from(&bstr).unwrap_or_default();
+                    if !txt.is_empty() {
+                        extracted.value = Some(NodeValue::text(txt));
+                    }
+                }
+            }
+        }
+    }
+
+    let bounds = unsafe { elem.CachedBoundingRectangle() }.ok().and_then(|r| {
+        if r.right <= r.left || r.bottom <= r.top {
+            None
+        } else {
+            let rect = RECT {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            };
+            Some(rect_to_bounding_box(rect, ctx.scale_factor))
+        }
+    });
+
+    let mut node = UiNode::new(role, extracted.capabilities);
+    // Temporary correlation tag; overwritten by post-pruning `prune_and_number_roots`.
+    node.ref_id = ctx.next_temp_id;
+    ctx.next_temp_id = ctx.next_temp_id.saturating_add(1);
+
+    node.name = name;
+    node.description = description;
+    node.shortcut = shortcut;
+    node.value = extracted.value;
+    node.bounds = bounds;
+    node.enforce_password_redaction();
+
+    if ctx.options.include_raw_meta || is_untrusted {
+        node.platform_meta = Some(PlatformMeta {
+            automation_id,
+            class_name,
+            native_role: Some(native_control_type_name(control_type).into()),
+            ax_subrole: None,
+            provenance: if is_untrusted {
+                ContentProvenance::UntrustedContent
+            } else {
+                ContentProvenance::TrustedChrome
+            },
+            virtual_total_count: None,
+            virtual_visible_range: None,
+        });
+    }
+
+    // Descend into cached children if within depth and offscreen rules
+    let skip_children = is_offscreen
+        && !ctx.options.include_offscreen
+        && !node.capabilities.contains(Capabilities::VIRTUALIZED);
+
+    let mut children = Vec::new();
+    if !skip_children {
+        if depth >= ctx.options.max_depth {
+            ctx.stats.truncated_by_depth_or_budget = true;
+        } else if let Ok(child_array) = unsafe { elem.GetCachedChildren() } {
+            let count = unsafe { child_array.Length() }.unwrap_or(0);
+            for i in 0..count {
+                if Instant::now() >= ctx.deadline {
+                    ctx.stats.truncated_by_depth_or_budget = true;
+                    break;
+                }
+                if let Ok(raw_child) = unsafe { child_array.GetElement(i) } {
+                    // Refresh child's own cached properties + grandchildren in one RPC call
+                    let hydrated_child = unsafe { raw_child.BuildUpdatedCache(ctx.cache_request) }
+                        .unwrap_or(raw_child);
+                    if let Some(child_node) =
+                        walk_cached_element(&hydrated_child, depth + 1, is_untrusted, ctx)
+                    {
+                        children.push(child_node);
+                    }
+                }
+            }
+        }
+    }
+
+    Some(RawWinNode {
+        node,
+        element: elem.clone(),
+        children,
+    })
+}
+
+fn read_cached_bstr<F>(f: F) -> Option<String>
+where
+    F: FnOnce() -> windows::core::Result<BSTR>,
+{
+    let bstr = f().ok()?;
+    let s = String::try_from(&bstr).ok()?;
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn read_runtime_id(elem: &IUIAutomationElement) -> Option<Vec<i32>> {
+    let sa_ptr: *mut SAFEARRAY = unsafe { elem.GetRuntimeId() }.ok()?;
+    if sa_ptr.is_null() {
+        return None;
+    }
+    unsafe {
+        let sa = &*sa_ptr;
+        if sa.cDims == 0 || sa.pvData.is_null() {
+            return None;
+        }
+        let len = usize::try_from(sa.rgsabound[0].cElements).unwrap_or(0);
+        if len == 0 || len > 64 {
+            return Some(Vec::new());
+        }
+        let slice = std::slice::from_raw_parts(sa.pvData.cast::<i32>(), len);
+        Some(slice.to_vec())
+    }
+}

@@ -11,3 +11,5 @@ optikos-core = { path = "../optikos-core" }
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
+windows-core.workspace = true
+xxhash-rust.workspace = true

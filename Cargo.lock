@@ -276,6 +276,8 @@ version = "0.1.0"
 dependencies = [
  "optikos-core",
  "windows",
+ "windows-core",
+ "xxhash-rust",
 ]
 
 [[package]]
