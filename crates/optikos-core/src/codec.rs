@@ -1,0 +1,422 @@
+use std::fmt::{self, Write as _};
+
+use serde::{Deserialize, Serialize};
+
+use crate::capabilities::Capabilities;
+use crate::diff::{DeltaOp, SnapshotDelta};
+use crate::error::{OptikosError, OptikosResult};
+use crate::node::{ContentProvenance, NodeValue, ToggleState, UiNode, REDACTED_VALUE};
+use crate::snapshot::UiSnapshot;
+
+/// Wire serialization format selector (SPEC §9.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum OutputFormat {
+    /// Token-optimized indented line-oriented DSL for LLM/VLM contexts (default).
+    #[default]
+    CompactDsl,
+    /// Structured RFC 8259 JSON envelope.
+    Json,
+    /// Pretty-printed JSON for human inspection and CLI debugging.
+    JsonPretty,
+}
+
+/// Optional formatting and token-budget controls for snapshot rendering (SPEC §9.1.A).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormatOptions {
+    /// Target serialization format.
+    pub format: OutputFormat,
+    /// Include physical `(x,y,w,h)` bounding boxes on every line (`default: true`).
+    pub include_bounds: bool,
+    /// Include 16-hex-digit `#stable_hash` suffixes on every node (`default: false`).
+    pub include_hashes: bool,
+    /// Optional approximate token ceiling (`~4 chars/token`); truncates cleanly when exceeded.
+    pub max_tokens: Option<usize>,
+}
+
+impl Default for FormatOptions {
+    fn default() -> Self {
+        Self {
+            format: OutputFormat::CompactDsl,
+            include_bounds: true,
+            include_hashes: false,
+            max_tokens: None,
+        }
+    }
+}
+
+/// Renders a `UiSnapshot` according to `options` (SPEC §9.1).
+pub fn encode_snapshot(snapshot: &UiSnapshot, options: FormatOptions) -> OptikosResult<String> {
+    let mut rendered = match options.format {
+        OutputFormat::CompactDsl => render_snapshot_dsl(snapshot, options),
+        OutputFormat::Json => serde_json::to_string(snapshot)
+            .map_err(|e| OptikosError::Codec(format!("JSON snapshot encode failed: {e}")))?,
+        OutputFormat::JsonPretty => serde_json::to_string_pretty(snapshot)
+            .map_err(|e| OptikosError::Codec(format!("JSON pretty snapshot encode failed: {e}")))?,
+    };
+
+    if let Some(max_tokens) = options.max_tokens {
+        apply_token_budget(&mut rendered, max_tokens);
+    }
+
+    Ok(rendered)
+}
+
+/// Renders an incremental `SnapshotDelta` according to `options` (SPEC §4.4.B, §9.1).
+pub fn encode_delta(delta: &SnapshotDelta, options: FormatOptions) -> OptikosResult<String> {
+    let mut rendered = match options.format {
+        OutputFormat::CompactDsl => render_delta_dsl(delta, options),
+        OutputFormat::Json => serde_json::to_string(delta)
+            .map_err(|e| OptikosError::Codec(format!("JSON delta encode failed: {e}")))?,
+        OutputFormat::JsonPretty => serde_json::to_string_pretty(delta)
+            .map_err(|e| OptikosError::Codec(format!("JSON pretty delta encode failed: {e}")))?,
+    };
+
+    if let Some(max_tokens) = options.max_tokens {
+        apply_token_budget(&mut rendered, max_tokens);
+    }
+
+    Ok(rendered)
+}
+
+/// Renders a `UiSnapshot` into the token-dense `CompactDsl` representation (SPEC §9.1.A).
+#[must_use]
+pub fn render_snapshot_dsl(snapshot: &UiSnapshot, options: FormatOptions) -> String {
+    let estimated_bytes = snapshot.stats.total_nodes_emitted.saturating_mul(64).max(256);
+    let mut out = String::with_capacity(estimated_bytes);
+
+    let _ = writeln!(
+        out,
+        "# snapshot={} os={} nodes={} latency={}ms",
+        snapshot.snapshot_id,
+        snapshot.os,
+        snapshot.stats.total_nodes_emitted,
+        snapshot.stats.capture_duration_ms,
+    );
+
+    for win in &snapshot.windows {
+        let _ = writeln!(
+            out,
+            "# window=0x{:x} pid={} app=\"{}\" title=\"{}\" focused={} z={}{}",
+            win.window_id,
+            win.pid,
+            escape_dsl_str(&win.process_name),
+            escape_dsl_str(&win.title),
+            win.is_focused,
+            win.z_order,
+            if win.access_blocked {
+                " [ACCESS_BLOCKED]"
+            } else {
+                ""
+            },
+        );
+    }
+
+    for root in &snapshot.roots {
+        write_node_dsl(&mut out, root, 0, options, false);
+    }
+
+    out
+}
+
+/// Renders a `SnapshotDelta` into compact line-oriented delta markers (`+`, `-`, `~`, `>`).
+#[must_use]
+pub fn render_delta_dsl(delta: &SnapshotDelta, options: FormatOptions) -> String {
+    let mut out = String::with_capacity(256);
+    let _ = writeln!(
+        out,
+        "# delta base={} target={} full_resync={} change_ratio={:.2}",
+        delta.base_snapshot_id,
+        delta.target_snapshot_id,
+        delta.full_snapshot_required,
+        delta.change_ratio,
+    );
+
+    for op in &delta.operations {
+        match op {
+            DeltaOp::Added {
+                parent_hash,
+                sibling_index,
+                node,
+            } => {
+                let parent_str = parent_hash
+                    .map(|h| format!("#{h:016x}"))
+                    .unwrap_or_else(|| "root".into());
+                let _ = writeln!(out, "+ parent={parent_str} index={sibling_index}");
+                write_node_dsl(&mut out, node, 1, options, false);
+            }
+            DeltaOp::Removed {
+                stable_hash,
+                former_ref_id,
+                role,
+            } => {
+                let _ = writeln!(out, "- @{former_ref_id} #{stable_hash:016x} {role}");
+            }
+            DeltaOp::Modified {
+                stable_hash,
+                new_ref_id,
+                name,
+                value,
+                capabilities,
+                bounds,
+            } => {
+                let _ = write!(out, "~ @{new_ref_id} #{stable_hash:016x}");
+                if let Some(new_name) = name {
+                    match new_name {
+                        Some(n) => {
+                            let _ = write!(out, " name=\"{}\"", escape_dsl_str(n));
+                        }
+                        None => {
+                            let _ = write!(out, " name=null");
+                        }
+                    }
+                }
+                if let Some(new_val) = value {
+                    let _ = write!(out, " ");
+                    write_node_value_dsl(&mut out, new_val.as_ref(), false);
+                }
+                if let Some(caps) = capabilities {
+                    let _ = write!(out, " [{caps}]");
+                }
+                if let Some(Some(b)) = bounds {
+                    let _ = write!(out, " {b}");
+                }
+                let _ = writeln!(out);
+            }
+            DeltaOp::FocusMoved {
+                previous_hash,
+                new_hash,
+                new_ref_id,
+            } => {
+                let prev_str = previous_hash
+                    .map(|h| format!("#{h:016x}"))
+                    .unwrap_or_else(|| "none".into());
+                let _ = writeln!(out, "> focus {prev_str} -> @{new_ref_id} #{new_hash:016x}");
+            }
+        }
+    }
+
+    out
+}
+
+fn write_node_dsl(
+    out: &mut String,
+    node: &UiNode,
+    depth: usize,
+    options: FormatOptions,
+    parent_untrusted: bool,
+) {
+    let is_untrusted = parent_untrusted
+        || node
+        .platform_meta
+        .as_ref()
+        .is_some_and(|m| m.provenance == ContentProvenance::UntrustedContent);
+
+    if is_untrusted && !parent_untrusted {
+        write_indent(out, depth);
+        let _ = writeln!(out, "--- BEGIN UNTRUSTED CONTENT ---");
+    }
+
+    write_indent(out, depth);
+    let _ = write!(out, "@{} {}", node.ref_id, node.role);
+
+    if let Some(name) = node.name.as_deref() {
+        if !name.is_empty() {
+            let _ = write!(out, " \"{}\"", escape_dsl_str(name));
+        }
+    }
+
+    let is_password = node.capabilities.contains(Capabilities::PASSWORD);
+    if let Some(val) = &node.value {
+        let _ = write!(out, " ");
+        write_node_value_dsl(out, Some(val), is_password);
+    }
+
+    if !node.capabilities.is_empty() {
+        let _ = write!(out, " [{}]", node.capabilities);
+    }
+
+    if options.include_bounds {
+        if let Some(bounds) = &node.bounds {
+            let _ = write!(out, " {bounds}");
+        }
+    }
+
+    if options.include_hashes {
+        let _ = write!(out, " #{:016x}", node.stable_hash);
+    }
+
+    if let Some(shortcut) = node.shortcut.as_deref() {
+        if !shortcut.is_empty() {
+            let _ = write!(out, " key=\"{}\"", escape_dsl_str(shortcut));
+        }
+    }
+
+    let _ = writeln!(out);
+
+    for child in &node.children {
+        write_node_dsl(out, child, depth + 1, options, is_untrusted);
+    }
+
+    if is_untrusted && !parent_untrusted {
+        write_indent(out, depth);
+        let _ = writeln!(out, "--- END UNTRUSTED CONTENT ---");
+    }
+}
+
+fn write_node_value_dsl(out: &mut String, value: Option<&NodeValue>, is_password: bool) {
+    match value {
+        None => {
+            let _ = write!(out, "val=null");
+        }
+        Some(NodeValue::Text { text, .. }) => {
+            if is_password || text == REDACTED_VALUE {
+                let _ = write!(out, "val=\"{REDACTED_VALUE}\"");
+            } else {
+                let _ = write!(out, "val=\"{}\"", escape_dsl_str(text));
+            }
+        }
+        Some(NodeValue::Range {
+                 current, min, max, ..
+             }) => {
+            let _ = write!(out, "val={current}({min}..{max})");
+        }
+        Some(NodeValue::Toggle(state)) => {
+            let label = match state {
+                ToggleState::Off => "off",
+                ToggleState::On => "on",
+                ToggleState::Indeterminate => "indeterminate",
+            };
+            let _ = write!(out, "val={label}");
+        }
+    }
+}
+
+fn write_indent(out: &mut String, depth: usize) {
+    for _ in 0..depth {
+        out.push_str("  ");
+    }
+}
+
+fn escape_dsl_str(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            c if c.is_control() => {}
+            c => escaped.push(c),
+        }
+    }
+    escaped
+}
+
+fn apply_token_budget(output: &mut String, max_tokens: usize) {
+    // Approximate 4 characters per token, reserving space for the truncation notice.
+    const NOTICE: &str = "\n# [... truncated to fit token budget ...]\n";
+    let max_chars = max_tokens.saturating_mul(4);
+    if output.chars().count() <= max_chars {
+        return;
+    }
+
+    let keep_chars = max_chars.saturating_sub(NOTICE.len());
+    let mut byte_idx = output
+        .char_indices()
+        .nth(keep_chars)
+        .map_or(output.len(), |(idx, _)| idx);
+
+    // Snap backward to the nearest newline so we never cut a DSL line mid-token.
+    if let Some(nl) = output[..byte_idx].rfind('\n') {
+        byte_idx = nl;
+    }
+
+    output.truncate(byte_idx);
+    output.push_str(NOTICE);
+}
+
+/// Encodes a serializable payload into a length-prefixed binary wire frame
+/// (`[0x4F, 0x50, 0x54, 0x4B]` `"OPTK"` magic + `u32` big-endian payload length + JSON bytes)
+/// for low-overhead IPC/FFI transport (SPEC §9.1.C).
+pub fn encode_binary_frame<T: Serialize>(payload: &T) -> OptikosResult<Vec<u8>> {
+    const MAGIC: &[u8; 4] = b"OPTK";
+    let body = serde_json::to_vec(payload)
+        .map_err(|e| OptikosError::Codec(format!("binary frame encode failed: {e}")))?;
+    let len = u32::try_from(body.len())
+        .map_err(|_| OptikosError::Codec("binary frame exceeds u32::MAX bytes".into()))?;
+
+    let mut frame = Vec::with_capacity(8 + body.len());
+    frame.extend_from_slice(MAGIC);
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(&body);
+    Ok(frame)
+}
+
+/// Decodes a length-prefixed `"OPTK"` binary wire frame back into `T`.
+pub fn decode_binary_frame<T: for<'de> Deserialize<'de>>(frame: &[u8]) -> OptikosResult<T> {
+    if frame.len() < 8 || &frame[0..4] != b"OPTK" {
+        return Err(OptikosError::Codec("invalid OPTK binary frame header".into()));
+    }
+    let declared_len = u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]) as usize;
+    if frame.len() < 8 + declared_len {
+        return Err(OptikosError::Codec(format!(
+            "truncated OPTK frame: expected {} bytes, got {}",
+            8 + declared_len,
+            frame.len()
+        )));
+    }
+    serde_json::from_slice(&frame[8..8 + declared_len])
+        .map_err(|e| OptikosError::Codec(format!("binary frame decode failed: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::BoundingBox;
+    use crate::role::Role;
+    use crate::snapshot::{CaptureScope, CaptureStats};
+
+    #[test]
+    fn renders_compact_dsl_with_bounds_and_redacted_password() {
+        let mut snap = UiSnapshot::new(7, 1_700_000_000, "windows", CaptureScope::ActiveWindow);
+        snap.stats = CaptureStats {
+            total_nodes_emitted: 2,
+            capture_duration_ms: 4,
+            ..CaptureStats::default()
+        };
+
+        let mut win = UiNode::new(Role::Window, Capabilities::empty());
+        win.ref_id = 1;
+        win.name = Some("Login".into());
+
+        let mut pwd = UiNode::new(
+            Role::TextField,
+            Capabilities::EDITABLE | Capabilities::FOCUSABLE | Capabilities::PASSWORD,
+        );
+        pwd.ref_id = 2;
+        pwd.name = Some("Password".into());
+        pwd.value = Some(NodeValue::text("super-secret"));
+        pwd.bounds = Some(BoundingBox::from_physical(100, 200, 240, 32, 1.0));
+
+        win.children.push(pwd);
+        snap.roots.push(win);
+
+        let dsl = encode_snapshot(&snap, FormatOptions::default()).unwrap();
+        assert!(dsl.contains("# snapshot=7 os=windows nodes=2 latency=4ms"));
+        assert!(dsl.contains("@1 Window \"Login\""));
+        assert!(dsl.contains(
+            "@2 TextField \"Password\" val=\"[REDACTED]\" [editable,focusable,password] (100,200,240,32)"
+        ));
+        assert!(!dsl.contains("super-secret"));
+    }
+
+    #[test]
+    fn binary_frame_roundtrips_cleanly() {
+        let snap = UiSnapshot::new(3, 999, "linux", CaptureScope::Desktop);
+        let frame = encode_binary_frame(&snap).unwrap();
+        let decoded: UiSnapshot = decode_binary_frame(&frame).unwrap();
+        assert_eq!(decoded.snapshot_id, 3);
+        assert_eq!(decoded.os, "linux");
+    }
+}

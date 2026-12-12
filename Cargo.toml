@@ -33,3 +33,6 @@ windows = { version = "0.101", features = [
     "Win32_UI_HiDpi",
 ] }
 cbindgen = "0.29.4"
+thiserror = "2.0.12"
+bitflags = { version = "2.9.0", features = ["serde"] }
+xxhash-rust = { version = "0.8.15", features = ["xxh3"] }
