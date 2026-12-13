@@ -1,19 +1,13 @@
 //! AT-SPI2 D-Bus discovery, tree traversal, semantic action dispatch, and Z-order
 //! hit-testing over pure-Rust `zbus` blocking IPC (SPEC §4.2, §6.2.A, §10.2.A).
 
-use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::collections::HashMap;
 
-use optikos_core::capabilities::Capabilities;
 use optikos_core::error::{OptikosError, OptikosResult};
-use optikos_core::geometry::{BoundingBox, DisplayInfo, Point};
-use optikos_core::node::{NodeValue, PlatformMeta, ToggleState, UiNode, WindowContext};
-use optikos_core::role::Role;
+use optikos_core::geometry::{DisplayInfo, Point};
+use optikos_core::node::{UiNode, WindowContext};
 use optikos_core::security::AccessControlPolicy;
-use optikos_core::snapshot::{CaptureScope, CaptureStats, SnapshotOptions};
-
-use crate::display::{compute_window_id, resolve_process_name, scale_factor_at};
-use crate::role_map::{atspi_role_name, capabilities_from_interfaces, map_atspi_role, map_atspi_states};
+use optikos_core::snapshot::{CaptureScope, SnapshotOptions};
 
 /// Live AT-SPI2 D-Bus object reference retained for direct semantic actuation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -215,9 +209,21 @@ fn bind_recursive(
 
 #[cfg(target_os = "linux")]
 mod linux_impl {
-    use super::*;
+    use std::collections::HashSet;
+    use std::time::{Duration, Instant};
+
+    use optikos_core::capabilities::Capabilities;
+    use optikos_core::geometry::BoundingBox;
+    use optikos_core::node::{NodeValue, PlatformMeta, ToggleState};
+    use optikos_core::role::Role;
     use zbus::blocking::{Connection, Proxy};
-    use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+    use zbus::zvariant::{OwnedObjectPath, Value};
+
+    use super::*;
+    use crate::display::{compute_window_id, resolve_process_name, scale_factor_at};
+    use crate::role_map::{
+        atspi_role_name, capabilities_from_interfaces, map_atspi_role, map_atspi_states,
+    };
 
     const REGISTRY_DEST: &str = "org.a11y.atspi.Registry";
     const ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
@@ -246,9 +252,9 @@ mod linux_impl {
             .map_err(|e| format!("failed to connect to D-Bus session bus: {e}"))?;
         let proxy = Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus")
             .map_err(|e| format!("failed to create org.a11y.Bus proxy: {e}"))?;
-        let addr: String = proxy
-            .call("GetAddress", &())
-            .map_err(|e| format!("org.a11y.Bus.GetAddress failed (is at-spi2-bus-launcher running?): {e}"))?;
+        let addr: String = proxy.call("GetAddress", &()).map_err(|e| {
+            format!("org.a11y.Bus.GetAddress failed (is at-spi2-bus-launcher running?): {e}")
+        })?;
 
         if addr.trim().is_empty() {
             Err("org.a11y.Bus.GetAddress returned an empty bus address".into())
@@ -271,12 +277,9 @@ mod linux_impl {
         let Ok(session) = Connection::session() else {
             return;
         };
-        let Ok(status_proxy) = Proxy::new(
-            &session,
-            "org.a11y.Bus",
-            "/org/a11y/bus",
-            "org.a11y.Status",
-        ) else {
+        let Ok(status_proxy) =
+            Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Status")
+        else {
             return;
         };
         let _ = status_proxy.set_property("ScreenReaderEnabled", true);
@@ -348,7 +351,12 @@ mod linux_impl {
         ))
     }
 
-    fn fetch_string_prop(conn: &Connection, bus_name: &str, path: &str, prop: &str) -> Option<String> {
+    fn fetch_string_prop(
+        conn: &Connection,
+        bus_name: &str,
+        path: &str,
+        prop: &str,
+    ) -> Option<String> {
         let proxy = Proxy::new(conn, bus_name, path, IFACE_ACCESSIBLE).ok()?;
         let val: String = proxy.get_property(prop).ok()?;
         let trimmed = val.trim();
@@ -370,7 +378,9 @@ mod linux_impl {
         let Ok(proxy) = Proxy::new(conn, bus_name, path, IFACE_ACCESSIBLE) else {
             return Vec::new();
         };
-        proxy.call::<_, _, Vec<u32>>("GetState", &()).unwrap_or_default()
+        proxy
+            .call::<_, _, Vec<u32>>("GetState", &())
+            .unwrap_or_default()
     }
 
     fn fetch_interfaces(conn: &Connection, bus_name: &str, path: &str) -> Vec<String> {
@@ -430,7 +440,8 @@ mod linux_impl {
                 let char_count = text_proxy.get_property::<i32>("CharacterCount").unwrap_or(0);
                 if char_count > 0 {
                     let bounded = char_count.min(8_192);
-                    if let Ok(txt) = text_proxy.call::<_, _, String>("GetText", &(0i32, bounded)) {
+                    if let Ok(txt) = text_proxy.call::<_, _, String>("GetText", &(0i32, bounded))
+                    {
                         let caret = text_proxy
                             .get_property::<i32>("CaretOffset")
                             .ok()
@@ -458,9 +469,8 @@ mod linux_impl {
         let start = Instant::now();
         let deadline = start + Duration::from_millis(options.timeout_ms);
 
-        let addr = resolve_atspi_bus_address().map_err(|msg| {
-            OptikosError::AccessibilityPermissionDenied { guidance: msg }
-        })?;
+        let addr = resolve_atspi_bus_address()
+            .map_err(|msg| OptikosError::AccessibilityPermissionDenied { guidance: msg })?;
         let conn = connect_atspi_bus(&addr).map_err(OptikosError::Driver)?;
         enable_session_a11y_flags();
 
@@ -508,8 +518,9 @@ mod linux_impl {
                     }
                 }
 
-                let title = fetch_string_prop(&conn, &win_ref.bus_name, &win_ref.object_path, "Name")
-                    .unwrap_or_default();
+                let title =
+                    fetch_string_prop(&conn, &win_ref.bus_name, &win_ref.object_path, "Name")
+                        .unwrap_or_default();
 
                 if let CaptureScope::AppNameOrTitle(pattern) = scope {
                     let pat = pattern.trim().to_ascii_lowercase();
@@ -534,8 +545,9 @@ mod linux_impl {
                     continue;
                 }
 
-                let bounds = fetch_extents(&conn, &win_ref.bus_name, &win_ref.object_path, displays)
-                    .unwrap_or_else(|| BoundingBox::from_physical(0, 0, 1280, 720, 1.0));
+                let bounds =
+                    fetch_extents(&conn, &win_ref.bus_name, &win_ref.object_path, displays)
+                        .unwrap_or_else(|| BoundingBox::from_physical(0, 0, 1280, 720, 1.0));
 
                 let blocked = !policy.can_perceive(&process_name);
                 let win_ctx = WindowContext {
@@ -576,7 +588,8 @@ mod linux_impl {
 
         // Fallback if ActiveWindow matched nothing because WM didn't set STATE_FOCUSED on frame:
         // retry with Desktop scope for the first visible window.
-        if matches!(scope, CaptureScope::ActiveWindow) && batch.roots.is_empty() && !batch.truncated {
+        if matches!(scope, CaptureScope::ActiveWindow) && batch.roots.is_empty() && !batch.truncated
+        {
             let desktop_batch = capture_atspi_trees_linux(
                 &CaptureScope::Desktop,
                 options,
@@ -641,7 +654,8 @@ mod linux_impl {
         let caps = role_caps | state_caps | iface_caps;
         let name = fetch_string_prop(conn, &obj.bus_name, &obj.object_path, "Name");
         let description = fetch_string_prop(conn, &obj.bus_name, &obj.object_path, "Description");
-        let value = fetch_node_value(conn, &obj.bus_name, &obj.object_path, role, caps, &interfaces);
+        let value =
+            fetch_node_value(conn, &obj.bus_name, &obj.object_path, role, caps, &interfaces);
         let bounds = fetch_extents(conn, &obj.bus_name, &obj.object_path, displays);
 
         let mut node = UiNode::new(role, caps);
@@ -706,9 +720,12 @@ mod linux_impl {
                 continue;
             };
             for win in windows {
-                let Ok(comp_proxy) =
-                    Proxy::new(&conn, &win.bus_name, &win.object_path, IFACE_COMPONENT)
-                else {
+                let Ok(comp_proxy) = Proxy::new(
+                    &conn,
+                    win.bus_name.as_str(),
+                    win.object_path.as_str(),
+                    IFACE_COMPONENT,
+                ) else {
                     continue;
                 };
                 if let Ok((hit_bus, hit_path)) = comp_proxy.call::<_, _, (String, OwnedObjectPath)>(
@@ -743,7 +760,12 @@ mod linux_impl {
     ) -> OptikosResult<bool> {
         let addr = resolve_atspi_bus_address().map_err(OptikosError::Driver)?;
         let conn = connect_atspi_bus(&addr).map_err(OptikosError::Driver)?;
-        let proxy = Proxy::new(&conn, &obj.bus_name, &obj.object_path, IFACE_ACTION)
+        let proxy = Proxy::new(
+            &conn,
+            obj.bus_name.as_str(),
+            obj.object_path.as_str(),
+            IFACE_ACTION,
+        )
             .map_err(|e| OptikosError::Driver(format!("Action proxy failed: {e}")))?;
 
         let n_actions: i32 = proxy.get_property("NActions").unwrap_or(0);
@@ -776,7 +798,12 @@ mod linux_impl {
     ) -> OptikosResult<bool> {
         let addr = resolve_atspi_bus_address().map_err(OptikosError::Driver)?;
         let conn = connect_atspi_bus(&addr).map_err(OptikosError::Driver)?;
-        let proxy = Proxy::new(&conn, &obj.bus_name, &obj.object_path, IFACE_EDITABLE_TEXT)
+        let proxy = Proxy::new(
+            &conn,
+            obj.bus_name.as_str(),
+            obj.object_path.as_str(),
+            IFACE_EDITABLE_TEXT,
+        )
             .map_err(|e| OptikosError::Driver(format!("EditableText proxy failed: {e}")))?;
 
         if clear_first {
@@ -786,7 +813,12 @@ mod linux_impl {
             return Ok(ok);
         }
 
-        let char_count = Proxy::new(&conn, &obj.bus_name, &obj.object_path, IFACE_TEXT)
+        let char_count = Proxy::new(
+            &conn,
+            obj.bus_name.as_str(),
+            obj.object_path.as_str(),
+            IFACE_TEXT,
+        )
             .ok()
             .and_then(|tp| tp.get_property::<i32>("CharacterCount").ok())
             .unwrap_or(0);
@@ -800,12 +832,16 @@ mod linux_impl {
     pub fn atspi_set_range_value_linux(obj: &AtspiObjectRef, value: f64) -> OptikosResult<bool> {
         let addr = resolve_atspi_bus_address().map_err(OptikosError::Driver)?;
         let conn = connect_atspi_bus(&addr).map_err(OptikosError::Driver)?;
-        let proxy = Proxy::new(&conn, &obj.bus_name, &obj.object_path, IFACE_VALUE)
+        let proxy = Proxy::new(
+            &conn,
+            obj.bus_name.as_str(),
+            obj.object_path.as_str(),
+            IFACE_VALUE,
+        )
             .map_err(|e| OptikosError::Driver(format!("Value proxy failed: {e}")))?;
         proxy
             .set_property("CurrentValue", Value::F64(value))
             .map_err(|e| OptikosError::Driver(format!("Value.CurrentValue set failed: {e}")))?;
-        let _ = OwnedValue::from(Value::F64(value));
         Ok(true)
     }
 
@@ -816,12 +852,15 @@ mod linux_impl {
         }
         let addr = resolve_atspi_bus_address().map_err(OptikosError::Driver)?;
         let conn = connect_atspi_bus(&addr).map_err(OptikosError::Driver)?;
-        let acc_proxy = Proxy::new(&conn, &obj.bus_name, &obj.object_path, IFACE_ACCESSIBLE)
+        let acc_proxy = Proxy::new(
+            &conn,
+            obj.bus_name.as_str(),
+            obj.object_path.as_str(),
+            IFACE_ACCESSIBLE,
+        )
             .map_err(|e| OptikosError::Driver(format!("Accessible proxy failed: {e}")))?;
 
-        let index_in_parent: i32 = acc_proxy
-            .call("GetIndexInParent", &())
-            .unwrap_or(-1);
+        let index_in_parent: i32 = acc_proxy.call("GetIndexInParent", &()).unwrap_or(-1);
         if index_in_parent < 0 {
             return Ok(false);
         }
@@ -835,7 +874,7 @@ mod linux_impl {
         };
         let sel_proxy = Proxy::new(
             &conn,
-            &resolved_parent_bus,
+            resolved_parent_bus.as_str(),
             parent_path.as_str(),
             IFACE_SELECTION,
         )
@@ -852,7 +891,12 @@ mod linux_impl {
     ) -> OptikosResult<bool> {
         let addr = resolve_atspi_bus_address().map_err(OptikosError::Driver)?;
         let conn = connect_atspi_bus(&addr).map_err(OptikosError::Driver)?;
-        let proxy = Proxy::new(&conn, &obj.bus_name, &obj.object_path, IFACE_COMPONENT)
+        let proxy = Proxy::new(
+            &conn,
+            obj.bus_name.as_str(),
+            obj.object_path.as_str(),
+            IFACE_COMPONENT,
+        )
             .map_err(|e| OptikosError::Driver(format!("Component proxy failed: {e}")))?;
 
         if scroll_only {

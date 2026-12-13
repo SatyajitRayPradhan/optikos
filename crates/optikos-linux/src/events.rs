@@ -2,9 +2,7 @@
 //! dedicated background worker thread (SPEC §7.3, §10.4.A).
 
 use optikos_core::error::{OptikosError, OptikosResult};
-use optikos_core::event::{
-    EventFilter, EventStream, DEFAULT_EVENT_CHANNEL_CAPACITY,
-};
+use optikos_core::event::{EventFilter, EventStream};
 
 /// Starts a background AT-SPI2 D-Bus signal listener matching `filter` and returns
 /// a bounded `EventStream` that automatically terminates the listener when dropped.
@@ -31,7 +29,7 @@ mod linux_events {
     use optikos_core::capabilities::Capabilities;
     use optikos_core::event::{
         ChangedProperty, EventNodeSummary, EventPublisher, LivePoliteness, StructureChangeType,
-        UiEvent, WindowEventKind,
+        UiEvent, WindowEventKind, DEFAULT_EVENT_CHANNEL_CAPACITY,
     };
     use optikos_core::geometry::BoundingBox;
     use optikos_core::node::WindowContext;
@@ -100,12 +98,9 @@ mod linux_events {
             let _ = reg_proxy.call::<_, _, ()>("RegisterEvent", &("focus:",));
         }
 
-        let Ok(rule) = MatchRule::builder()
+        let rule = MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
-            .build()
-        else {
-            return;
-        };
+            .build();
 
         let Ok(iter) = MessageIterator::for_match_rule(rule, &conn, Some(256)) else {
             return;
@@ -162,7 +157,13 @@ mod linux_events {
         // AT-SPI2 signal body signature: `(suuv a{sv})` -> `(detail, detail1, detail2, data, props)`
         let detail = msg
             .body()
-            .deserialize::<(String, i32, i32, zbus::zvariant::OwnedValue, std::collections::HashMap<String, zbus::zvariant::OwnedValue>)>()
+            .deserialize::<(
+                String,
+                i32,
+                i32,
+                zbus::zvariant::OwnedValue,
+                std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+            )>()
             .map(|(d, _, _, _, _)| d)
             .unwrap_or_default();
 
