@@ -43,4 +43,4 @@ thiserror = "2.0.12"
 bitflags = { version = "2.9.0", features = ["serde"] }
 xxhash-rust = { version = "0.8.15", features = ["xxh3"] }
 zbus = { version = "5.5", features = ["blocking-api"] }
-x11rb = { version = "0.13", features = ["xtest", "randr", "allow-unsafe-code"] }
+x11rb = { version = "0.13", features = ["xtest", "randr"] }
