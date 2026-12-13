@@ -7,13 +7,13 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use optikos_core::capabilities::Capabilities;
 use optikos_core::error::{OptikosError, OptikosResult};
 use optikos_core::geometry::{BoundingBox, DisplayInfo, Point};
-use optikos_core::hash::compute_stable_hash;
-use optikos_core::node::{NodeValue, PlatformMeta, ToggleState, UiNode};
-use optikos_core::prune::prune_tree;
-use optikos_core::role::Role;
-use optikos_core::snapshot::{
-    CaptureScope, CaptureStats, SnapshotOptions, UiSnapshot, WindowContext,
+use optikos_core::hash::assign_tree_hashes;
+use optikos_core::node::{
+    ContentProvenance, NodeValue, PlatformMeta, ToggleState, UiNode, WindowContext,
 };
+use optikos_core::prune::prune_and_number_roots;
+use optikos_core::role::Role;
+use optikos_core::snapshot::{CaptureScope, CaptureStats, SnapshotOptions, UiSnapshot};
 
 use crate::ax_map::{infer_ax_capabilities, is_sensitive_ax_field, map_ax_role};
 use crate::ax_sys::{
@@ -69,8 +69,7 @@ pub fn enumerate_displays() -> Vec<DisplayInfo> {
             scale,
         );
         out.push(DisplayInfo {
-            display_id: u64::from(id),
-            name: Some(format!("Display-{id}")),
+            id: format!("Display-{id}"),
             bounds,
             scale_factor: scale,
             is_primary: id == main_id,
@@ -245,7 +244,7 @@ pub fn capture_mac_snapshot(
                 })
                 .collect()
         }
-        CaptureScope::SubtreeRoot(_) => all_windows.iter().take(1).collect(),
+        CaptureScope::SubtreeRoot { .. } => all_windows.iter().take(1).collect(),
         other => {
             return Err(OptikosError::InvalidArgument(format!(
                 "unsupported CaptureScope variant: {other:?}"
@@ -269,6 +268,7 @@ pub fn capture_mac_snapshot(
     let mut roots: Vec<UiNode> = Vec::new();
     let mut win_contexts: Vec<WindowContext> = Vec::new();
     let mut seen_pids: HashSet<i32> = HashSet::new();
+    let mut used_hashes: HashSet<u64> = HashSet::new();
 
     for win_meta in &target_windows {
         win_contexts.push(WindowContext {
@@ -279,6 +279,7 @@ pub fn capture_mac_snapshot(
             bounds: win_meta.bounds,
             is_focused: Some(win_meta.pid) == front_pid,
             z_order: win_meta.z_order,
+            access_blocked: false,
         });
 
         // Traverse each owning application once so multi-window apps don't duplicate trees.
@@ -295,13 +296,9 @@ pub fn capture_mac_snapshot(
         }
 
         let mut visited_ptrs: HashSet<usize> = HashSet::new();
-        let mut ancestor_landmarks: Vec<(Role, String)> = Vec::new();
-        let mut seen_hashes: HashSet<u64> = HashSet::new();
-
         if let Some(app_node) = unsafe {
             walk_ax_element(
                 app_ref.as_ptr(),
-                &win_meta.owner_name,
                 0,
                 max_depth,
                 max_nodes,
@@ -311,19 +308,23 @@ pub fn capture_mac_snapshot(
                 &mut raw_visited,
                 &mut truncated,
                 &mut visited_ptrs,
-                &mut ancestor_landmarks,
-                &mut seen_hashes,
             )
         } {
-            roots.push(app_node);
+            let mut app_roots = vec![app_node];
+            assign_tree_hashes(&mut app_roots, &win_meta.owner_name, &mut used_hashes);
+            roots.extend(app_roots);
         }
     }
 
-    let pruned_roots = prune_tree(roots, options);
-    let mut total_emitted: u32 = 0;
-    let mut final_roots = pruned_roots;
-    assign_sequential_refs(&mut final_roots, &mut total_emitted);
-    let pruned_dropped = raw_visited.saturating_sub(total_emitted as usize);
+    let mut stats = CaptureStats {
+        raw_nodes_visited: raw_visited,
+        pruned_nodes_dropped: 0,
+        total_nodes_emitted: 0,
+        capture_duration_ms: 0,
+        truncated_by_depth_or_budget: truncated,
+    };
+    prune_and_number_roots(&mut roots, options, &mut stats);
+    stats.capture_duration_ms = start.elapsed().as_millis() as u64;
 
     let timestamp_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -333,14 +334,8 @@ pub fn capture_mac_snapshot(
     let mut snap = UiSnapshot::new(snapshot_id, timestamp_ms, "macos", scope.clone());
     snap.displays = displays;
     snap.windows = win_contexts;
-    snap.roots = final_roots;
-    snap.stats = CaptureStats {
-        raw_nodes_visited: raw_visited,
-        pruned_nodes_dropped: pruned_dropped,
-        total_nodes_emitted: total_emitted as usize,
-        capture_duration_ms: start.elapsed().as_millis() as u64,
-        truncated_by_depth_or_budget: truncated,
-    };
+    snap.roots = roots;
+    snap.stats = stats;
 
     Ok(snap)
 }
@@ -348,7 +343,6 @@ pub fn capture_mac_snapshot(
 #[allow(clippy::too_many_arguments)]
 unsafe fn walk_ax_element(
     elem: AXUIElementRef,
-    process_name: &str,
     depth: u32,
     max_depth: u32,
     max_nodes: usize,
@@ -358,8 +352,6 @@ unsafe fn walk_ax_element(
     raw_visited: &mut usize,
     truncated: &mut bool,
     visited_ptrs: &mut HashSet<usize>,
-    ancestor_landmarks: &mut Vec<(Role, String)>,
-    seen_hashes: &mut HashSet<u64>,
 ) -> Option<UiNode> {
     if elem.is_null() {
         return None;
@@ -458,11 +450,7 @@ unsafe fn walk_ax_element(
     }
 
     let value = if sensitive {
-        Some(NodeValue::Text {
-            text: "[REDACTED]".to_owned(),
-            caret_offset: None,
-            selection: None,
-        })
+        Some(NodeValue::text("[REDACTED]"))
     } else {
         vals[5]
             .as_ref()
@@ -476,52 +464,20 @@ unsafe fn walk_ax_element(
     node.value = value;
     node.bounds = bounds;
 
-    let mut hash = compute_stable_hash(
-        process_name,
-        ancestor_landmarks,
-        role,
-        identifier.as_deref(),
-        node.name.as_deref(),
-        0,
-    );
-    let mut salt: u32 = 1;
-    while !seen_hashes.insert(hash) {
-        hash = compute_stable_hash(
-            process_name,
-            ancestor_landmarks,
-            role,
-            identifier.as_deref(),
-            node.name.as_deref(),
-            salt,
-        );
-        salt = salt.saturating_add(1);
-    }
-    node.stable_hash = hash;
-
     if options.include_raw_meta {
         node.platform_meta = Some(PlatformMeta {
             automation_id: identifier,
             class_name: None,
             native_role: Some(ax_role),
-            subrole: ax_subrole,
-            untrusted_content: matches!(role, Role::Document),
+            ax_subrole,
+            provenance: if matches!(role, Role::Document) {
+                ContentProvenance::UntrustedContent
+            } else {
+                ContentProvenance::TrustedChrome
+            },
+            virtual_total_count: None,
+            virtual_visible_range: None,
         });
-    }
-
-    let is_landmark = matches!(
-        role,
-        Role::Window
-            | Role::Dialog
-            | Role::ToolBar
-            | Role::MenuBar
-            | Role::Menu
-            | Role::TabPanel
-            | Role::Table
-            | Role::Tree
-            | Role::Document
-    );
-    if is_landmark {
-        ancestor_landmarks.push((role, node.name.clone().unwrap_or_default()));
     }
 
     // Prefer `AXVisibleChildren` on large containers when available (SPEC §10.3.A).
@@ -540,7 +496,6 @@ unsafe fn walk_ax_element(
             if let Some(child_node) = unsafe {
                 walk_ax_element(
                     child_ptr,
-                    process_name,
                     depth + 1,
                     max_depth,
                     max_nodes,
@@ -550,17 +505,11 @@ unsafe fn walk_ax_element(
                     raw_visited,
                     truncated,
                     visited_ptrs,
-                    ancestor_landmarks,
-                    seen_hashes,
                 )
             } {
                 node.children.push(child_node);
             }
         }
-    }
-
-    if is_landmark {
-        ancestor_landmarks.pop();
     }
 
     Some(node)
@@ -604,11 +553,7 @@ unsafe fn extract_ax_value(
     caps: &mut Capabilities,
 ) -> Option<NodeValue> {
     if let Some(s) = unsafe { cf_to_string(cf) } {
-        return Some(NodeValue::Text {
-            text: truncate_utf8(&s, MAX_FIELD_BYTES),
-            caret_offset: None,
-            selection: None,
-        });
+        return Some(NodeValue::text(truncate_utf8(&s, MAX_FIELD_BYTES)));
     }
     if let Some(b) = unsafe { cf_to_bool(cf) } {
         if b {
@@ -682,14 +627,6 @@ pub fn mac_hit_test(point: Point) -> OptikosResult<Option<UiNode>> {
     let mut node = UiNode::new(role, Capabilities::empty());
     node.name = title;
     Ok(Some(node))
-}
-
-fn assign_sequential_refs(nodes: &mut [UiNode], next_id: &mut u32) {
-    for node in nodes {
-        *next_id = next_id.saturating_add(1);
-        node.ref_id = *next_id;
-        assign_sequential_refs(&mut node.children, next_id);
-    }
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {

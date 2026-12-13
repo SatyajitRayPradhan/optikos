@@ -1,13 +1,13 @@
 #![cfg(target_os = "macos")]
 
-use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use optikos_core::capabilities::Capabilities;
 use optikos_core::error::OptikosResult;
-use optikos_core::event::{EventFilter, EventStream, UiEvent};
-use optikos_core::node::UiNode;
+use optikos_core::event::{
+    EventFilter, EventNodeSummary, EventStream, UiEvent, DEFAULT_EVENT_CHANNEL_CAPACITY,
+};
 use optikos_core::role::Role;
 
 use crate::ax_map::map_ax_role;
@@ -19,36 +19,31 @@ use crate::tree::frontmost_app_pid;
 /// Spawns a bounded background observer polling macOS system-wide focus & frontmost app
 /// transitions into an `optikos_core::EventStream` (SPEC §7.3, §10.3).
 pub fn subscribe_mac_events(filter: EventFilter) -> OptikosResult<EventStream> {
-    let capacity = filter.channel_capacity.clamp(16, 4096);
-    let (tx, rx) = mpsc::sync_channel::<UiEvent>(capacity);
+    let include_focus = filter.include_focus;
+    let (publisher, stream) = EventStream::bounded(DEFAULT_EVENT_CHANNEL_CAPACITY, filter);
 
     thread::Builder::new()
         .name("optikos-mac-events".into())
         .spawn(move || {
-            let mut last_pid: Option<i32> = None;
             let mut last_focus_sig: Option<String> = None;
 
             loop {
-                let current_pid = frontmost_app_pid();
-                if current_pid != last_pid {
-                    last_pid = current_pid;
-                }
-
-                if filter.include_focus {
-                    if let Some((sig, node)) = sample_system_focused_node() {
+                if include_focus {
+                    let current_pid = frontmost_app_pid();
+                    if let Some((sig, summary)) = sample_system_focused_node() {
                         if last_focus_sig.as_deref() != Some(sig.as_str()) {
                             last_focus_sig = Some(sig);
+                            let timestamp_ms = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_millis() as u64)
+                                .unwrap_or(0);
                             let ev = UiEvent::FocusChanged {
+                                timestamp_ms,
                                 window_id: current_pid.unwrap_or(0) as u64,
-                                node,
+                                node: summary,
                                 previous_hash: None,
                             };
-                            if tx.try_send(ev).is_err() {
-                                // Channel full or receiver dropped; stop cleanly if disconnected.
-                                if rx_disconnected(&tx) {
-                                    break;
-                                }
-                            }
+                            let _ = publisher.publish(ev);
                         }
                     }
                 }
@@ -58,18 +53,10 @@ pub fn subscribe_mac_events(filter: EventFilter) -> OptikosResult<EventStream> {
         })
         .ok();
 
-    Ok(EventStream::new(rx))
+    Ok(stream)
 }
 
-fn rx_disconnected(tx: &mpsc::SyncSender<UiEvent>) -> bool {
-    // `try_send` returns `Err(TrySendError::Disconnected(_))` only when receiver is dropped.
-    // A zero-overhead probe isn't needed if we check on the next real event, so keep running
-    // until the next send detects `Disconnected`.
-    let _ = tx;
-    false
-}
-
-fn sample_system_focused_node() -> Option<(String, UiNode)> {
+fn sample_system_focused_node() -> Option<(String, EventNodeSummary)> {
     let sys = CfRef::new(unsafe { AXUIElementCreateSystemWide() })?;
     let focused = unsafe { ax_copy_attr(sys.as_ptr(), "AXFocusedUIElement") }?;
 
@@ -94,8 +81,13 @@ fn sample_system_focused_node() -> Option<(String, UiNode)> {
         .and_then(|v| unsafe { cf_to_string(v.as_ptr()) });
 
     let role: Role = map_ax_role(&ax_role, ax_subrole.as_deref());
-    let mut node = UiNode::new(role, Capabilities::FOCUSED);
-    node.name = title.clone();
+    let summary = EventNodeSummary {
+        stable_hash: 0,
+        role,
+        capabilities: Capabilities::FOCUSED,
+        name: title.clone(),
+        value: None,
+    };
 
     let sig = format!(
         "{:?}|{}|{}",
@@ -103,5 +95,5 @@ fn sample_system_focused_node() -> Option<(String, UiNode)> {
         identifier.unwrap_or_default(),
         title.unwrap_or_default()
     );
-    Some((sig, node))
+    Some((sig, summary))
 }

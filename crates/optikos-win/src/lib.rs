@@ -36,9 +36,10 @@ mod stub {
 
     impl WindowsDriver {
         pub fn new() -> OptikosResult<Self> {
-            Err(OptikosError::UnsupportedPlatform {
-                platform: std::env::consts::OS.into(),
-                feature: "Windows UI Automation (optikos-win)".into(),
+            Err(OptikosError::UnsupportedOnPlatform {
+                platform: std::env::consts::OS,
+                operation: "WindowsDriver::new".into(),
+                reason: "Windows UI Automation (optikos-win) requires Windows".into(),
             })
         }
     }
@@ -49,9 +50,10 @@ mod stub {
         }
 
         fn check_permissions(&self) -> OptikosResult<PermissionReport> {
-            Err(OptikosError::UnsupportedPlatform {
-                platform: std::env::consts::OS.into(),
-                feature: "Windows UI Automation (optikos-win)".into(),
+            Err(OptikosError::UnsupportedOnPlatform {
+                platform: std::env::consts::OS,
+                operation: "WindowsDriver::check_permissions".into(),
+                reason: "Windows UI Automation (optikos-win) requires Windows".into(),
             })
         }
 
@@ -60,9 +62,10 @@ mod stub {
             _scope: &CaptureScope,
             _options: &SnapshotOptions,
         ) -> OptikosResult<UiSnapshot> {
-            Err(OptikosError::UnsupportedPlatform {
-                platform: std::env::consts::OS.into(),
-                feature: "Windows UI Automation (optikos-win)".into(),
+            Err(OptikosError::UnsupportedOnPlatform {
+                platform: std::env::consts::OS,
+                operation: "WindowsDriver::capture_snapshot".into(),
+                reason: "Windows UI Automation (optikos-win) requires Windows".into(),
             })
         }
 
@@ -72,9 +75,10 @@ mod stub {
             _query: &SelectorQuery,
             _options: &SnapshotOptions,
         ) -> OptikosResult<Vec<UiNode>> {
-            Err(OptikosError::UnsupportedPlatform {
-                platform: std::env::consts::OS.into(),
-                feature: "Windows UI Automation (optikos-win)".into(),
+            Err(OptikosError::UnsupportedOnPlatform {
+                platform: std::env::consts::OS,
+                operation: "WindowsDriver::query_nodes".into(),
+                reason: "Windows UI Automation (optikos-win) requires Windows".into(),
             })
         }
 
@@ -83,23 +87,26 @@ mod stub {
             _action: &Action,
             _options: &ActionOptions,
         ) -> OptikosResult<ActionOutcome> {
-            Err(OptikosError::UnsupportedPlatform {
-                platform: std::env::consts::OS.into(),
-                feature: "Windows UI Automation (optikos-win)".into(),
+            Err(OptikosError::UnsupportedOnPlatform {
+                platform: std::env::consts::OS,
+                operation: "WindowsDriver::execute_action".into(),
+                reason: "Windows UI Automation (optikos-win) requires Windows".into(),
             })
         }
 
         fn hit_test(&self, _point: Point) -> OptikosResult<Option<UiNode>> {
-            Err(OptikosError::UnsupportedPlatform {
-                platform: std::env::consts::OS.into(),
-                feature: "Windows UI Automation (optikos-win)".into(),
+            Err(OptikosError::UnsupportedOnPlatform {
+                platform: std::env::consts::OS,
+                operation: "WindowsDriver::hit_test".into(),
+                reason: "Windows UI Automation (optikos-win) requires Windows".into(),
             })
         }
 
         fn subscribe_events(&self, _filter: EventFilter) -> OptikosResult<EventStream> {
-            Err(OptikosError::UnsupportedPlatform {
-                platform: std::env::consts::OS.into(),
-                feature: "Windows UI Automation (optikos-win)".into(),
+            Err(OptikosError::UnsupportedOnPlatform {
+                platform: std::env::consts::OS,
+                operation: "WindowsDriver::subscribe_events".into(),
+                reason: "Windows UI Automation (optikos-win) requires Windows".into(),
             })
         }
     }

@@ -1,7 +1,7 @@
 #![cfg(target_os = "macos")]
 #![allow(non_camel_case_types, non_upper_case_globals, dead_code)]
 
-use std::ffi::{c_char, c_double, c_float, c_int, c_uint, c_void, CStr};
+use std::ffi::{c_char, c_double, c_float, c_int, c_void, CStr};
 use std::ptr;
 
 pub type CFTypeRef = *const c_void;
@@ -404,7 +404,7 @@ pub unsafe fn ax_copy_multi_attrs(elem: AXUIElementRef, attr_names: &[&str]) -> 
     let mut keys: Vec<CfRef> = Vec::with_capacity(attr_names.len());
     for name in attr_names {
         let Some(k) = cf_string(name) else {
-            return vec![None; attr_names.len()];
+            return (0..attr_names.len()).map(|_| None).collect();
         };
         keys.push(k);
     }
@@ -417,7 +417,7 @@ pub unsafe fn ax_copy_multi_attrs(elem: AXUIElementRef, attr_names: &[&str]) -> 
             &kCFTypeArrayCallBacks,
         )
     }) else {
-        return vec![None; attr_names.len()];
+        return (0..attr_names.len()).map(|_| None).collect();
     };
 
     let mut values_array: CFArrayRef = ptr::null();
@@ -425,10 +425,10 @@ pub unsafe fn ax_copy_multi_attrs(elem: AXUIElementRef, attr_names: &[&str]) -> 
         AXUIElementCopyMultipleAttributeValues(elem, key_array.as_ptr(), 0, &mut values_array)
     };
     if err != kAXErrorSuccess || values_array.is_null() {
-        return vec![None; attr_names.len()];
+        return (0..attr_names.len()).map(|_| None).collect();
     }
     let Some(owned_values) = CfRef::new(values_array) else {
-        return vec![None; attr_names.len()];
+        return (0..attr_names.len()).map(|_| None).collect();
     };
 
     let count = unsafe { CFArrayGetCount(owned_values.as_ptr()) } as usize;

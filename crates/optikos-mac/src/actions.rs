@@ -6,8 +6,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use optikos_core::action::{
-    Action, ActionOutcome, ActionStatus, KeyCode, ModifierMask, MouseButton, ResolvedTarget,
-    ScrollAmount, ScrollDirection, TextEntryMode,
+    Action, ActionOutcome, ExecutionStatus, KeyCode, ModifierMask, MouseButton,
+    ResolvedTargetInfo, ScrollAmount, ScrollDirection, TextEntryMode,
 };
 use optikos_core::capabilities::Capabilities;
 use optikos_core::error::{OptikosError, OptikosResult};
@@ -18,13 +18,12 @@ use optikos_core::query::NodeTarget;
 use crate::ax_sys::{
     ax_copy_attr, cf_string, kAXErrorSuccess, kCFBooleanFalse, kCFBooleanTrue,
     kCFNumberFloat64Type, kCGEventLeftMouseDown, kCGEventLeftMouseUp, kCGEventMouseMoved,
-    kCGEventRightMouseDown, kCGEventRightMouseUp, kCGEventScrollWheel, kCGHIDEventTap,
-    kCGMouseButtonLeft, kCGMouseButtonRight, kCGScrollEventUnitPixel,
-    AXUIElementCreateApplication, AXUIElementPerformAction, AXUIElementRef,
-    AXUIElementSetAttributeValue, AXUIElementSetMessagingTimeout, CFNumberCreate,
-    CGEventCreateKeyboardEvent, CGEventCreateMouseEvent, CGEventCreateScrollWheelEvent,
-    CGEventKeyboardSetUnicodeString, CGEventPost, CGEventSetFlags, CGKeyCode, CGPoint, CfRef,
-    UniChar,
+    kCGEventRightMouseDown, kCGEventRightMouseUp, kCGHIDEventTap, kCGMouseButtonLeft,
+    kCGMouseButtonRight, kCGScrollEventUnitPixel, AXUIElementCreateApplication,
+    AXUIElementPerformAction, AXUIElementRef, AXUIElementSetAttributeValue,
+    AXUIElementSetMessagingTimeout, CFNumberCreate, CGEventCreateKeyboardEvent,
+    CGEventCreateMouseEvent, CGEventCreateScrollWheelEvent, CGEventKeyboardSetUnicodeString,
+    CGEventPost, CGEventSetFlags, CGKeyCode, CGPoint, CfRef, UniChar,
 };
 use crate::tree::{activate_electron_ax, enumerate_windows, frontmost_app_pid};
 
@@ -44,9 +43,9 @@ pub fn execute_mac_action(
             Ok(build_outcome(
                 &node,
                 if used_hw {
-                    ActionStatus::ExecutedHardwareFallback
+                    ExecutionStatus::ExecutedHardwareFallback
                 } else {
-                    ActionStatus::ExecutedSemantic
+                    ExecutionStatus::ExecutedSemantic
                 },
                 start,
             ))
@@ -58,7 +57,7 @@ pub fn execute_mac_action(
             post_mouse_click(center, MouseButton::Left, 2)?;
             Ok(build_outcome(
                 &node,
-                ActionStatus::ExecutedHardwareFallback,
+                ExecutionStatus::ExecutedHardwareFallback,
                 start,
             ))
         }
@@ -68,7 +67,11 @@ pub fn execute_mac_action(
             if !force_hardware {
                 if let Some(ax_elem) = find_ax_element_for_node(&node) {
                     if unsafe { perform_ax_action(ax_elem.as_ptr(), "AXShowMenu") }.is_ok() {
-                        return Ok(build_outcome(&node, ActionStatus::ExecutedSemantic, start));
+                        return Ok(build_outcome(
+                            &node,
+                            ExecutionStatus::ExecutedSemantic,
+                            start,
+                        ));
                     }
                 }
             }
@@ -76,7 +79,7 @@ pub fn execute_mac_action(
             post_mouse_click(center, MouseButton::Right, 1)?;
             Ok(build_outcome(
                 &node,
-                ActionStatus::ExecutedHardwareFallback,
+                ExecutionStatus::ExecutedHardwareFallback,
                 start,
             ))
         }
@@ -98,7 +101,7 @@ pub fn execute_mac_action(
                 if already {
                     return Ok(build_outcome(
                         &node,
-                        ActionStatus::NoOpAlreadyInTargetState,
+                        ExecutionStatus::NoOpAlreadyInTargetState,
                         start,
                     ));
                 }
@@ -107,9 +110,9 @@ pub fn execute_mac_action(
             Ok(build_outcome(
                 &node,
                 if used_hw {
-                    ActionStatus::ExecutedHardwareFallback
+                    ExecutionStatus::ExecutedHardwareFallback
                 } else {
-                    ActionStatus::ExecutedSemantic
+                    ExecutionStatus::ExecutedSemantic
                 },
                 start,
             ))
@@ -120,7 +123,7 @@ pub fn execute_mac_action(
             if node.capabilities.contains(Capabilities::SELECTED) {
                 return Ok(build_outcome(
                     &node,
-                    ActionStatus::NoOpAlreadyInTargetState,
+                    ExecutionStatus::NoOpAlreadyInTargetState,
                     start,
                 ));
             }
@@ -129,7 +132,11 @@ pub fn execute_mac_action(
                     if unsafe { set_ax_bool(ax_elem.as_ptr(), "AXSelected", true) }.is_ok()
                         || unsafe { perform_ax_action(ax_elem.as_ptr(), "AXPress") }.is_ok()
                     {
-                        return Ok(build_outcome(&node, ActionStatus::ExecutedSemantic, start));
+                        return Ok(build_outcome(
+                            &node,
+                            ExecutionStatus::ExecutedSemantic,
+                            start,
+                        ));
                     }
                 }
             }
@@ -137,7 +144,7 @@ pub fn execute_mac_action(
             post_mouse_click(center, MouseButton::Left, 1)?;
             Ok(build_outcome(
                 &node,
-                ActionStatus::ExecutedHardwareFallback,
+                ExecutionStatus::ExecutedHardwareFallback,
                 start,
             ))
         }
@@ -147,7 +154,7 @@ pub fn execute_mac_action(
             if node.capabilities.contains(Capabilities::EXPANDED) {
                 return Ok(build_outcome(
                     &node,
-                    ActionStatus::NoOpAlreadyInTargetState,
+                    ExecutionStatus::NoOpAlreadyInTargetState,
                     start,
                 ));
             }
@@ -155,14 +162,18 @@ pub fn execute_mac_action(
                 if unsafe { set_ax_bool(ax_elem.as_ptr(), "AXExpanded", true) }.is_ok()
                     || unsafe { perform_ax_action(ax_elem.as_ptr(), "AXPress") }.is_ok()
                 {
-                    return Ok(build_outcome(&node, ActionStatus::ExecutedSemantic, start));
+                    return Ok(build_outcome(
+                        &node,
+                        ExecutionStatus::ExecutedSemantic,
+                        start,
+                    ));
                 }
             }
             let center = require_center(&node, "Expand")?;
             post_mouse_click(center, MouseButton::Left, 1)?;
             Ok(build_outcome(
                 &node,
-                ActionStatus::ExecutedHardwareFallback,
+                ExecutionStatus::ExecutedHardwareFallback,
                 start,
             ))
         }
@@ -172,7 +183,7 @@ pub fn execute_mac_action(
             if !node.capabilities.contains(Capabilities::EXPANDED) {
                 return Ok(build_outcome(
                     &node,
-                    ActionStatus::NoOpAlreadyInTargetState,
+                    ExecutionStatus::NoOpAlreadyInTargetState,
                     start,
                 ));
             }
@@ -180,14 +191,18 @@ pub fn execute_mac_action(
                 if unsafe { set_ax_bool(ax_elem.as_ptr(), "AXExpanded", false) }.is_ok()
                     || unsafe { perform_ax_action(ax_elem.as_ptr(), "AXPress") }.is_ok()
                 {
-                    return Ok(build_outcome(&node, ActionStatus::ExecutedSemantic, start));
+                    return Ok(build_outcome(
+                        &node,
+                        ExecutionStatus::ExecutedSemantic,
+                        start,
+                    ));
                 }
             }
             let center = require_center(&node, "Collapse")?;
             post_mouse_click(center, MouseButton::Left, 1)?;
             Ok(build_outcome(
                 &node,
-                ActionStatus::ExecutedHardwareFallback,
+                ExecutionStatus::ExecutedHardwareFallback,
                 start,
             ))
         }
@@ -196,7 +211,11 @@ pub fn execute_mac_action(
             if let Some(ax_elem) = find_ax_element_for_node(&node) {
                 let _ = unsafe { perform_ax_action(ax_elem.as_ptr(), "AXScrollToVisible") };
             }
-            Ok(build_outcome(&node, ActionStatus::ExecutedSemantic, start))
+            Ok(build_outcome(
+                &node,
+                ExecutionStatus::ExecutedSemantic,
+                start,
+            ))
         }
         Action::SetText {
             target,
@@ -218,9 +237,9 @@ pub fn execute_mac_action(
             Ok(build_outcome(
                 &node,
                 if used_hw {
-                    ActionStatus::ExecutedHardwareFallback
+                    ExecutionStatus::ExecutedHardwareFallback
                 } else {
-                    ActionStatus::ExecutedSemantic
+                    ExecutionStatus::ExecutedSemantic
                 },
                 start,
             ))
@@ -249,9 +268,9 @@ pub fn execute_mac_action(
             Ok(build_outcome(
                 &node,
                 if used_hw {
-                    ActionStatus::ExecutedHardwareFallback
+                    ExecutionStatus::ExecutedHardwareFallback
                 } else {
-                    ActionStatus::ExecutedSemantic
+                    ExecutionStatus::ExecutedSemantic
                 },
                 start,
             ))
@@ -271,9 +290,9 @@ pub fn execute_mac_action(
             Ok(build_outcome(
                 &node,
                 if used_hw {
-                    ActionStatus::ExecutedHardwareFallback
+                    ExecutionStatus::ExecutedHardwareFallback
                 } else {
-                    ActionStatus::ExecutedSemantic
+                    ExecutionStatus::ExecutedSemantic
                 },
                 start,
             ))
@@ -287,7 +306,11 @@ pub fn execute_mac_action(
                 }
             })?;
             unsafe { set_ax_f64(ax_elem.as_ptr(), "AXValue", *value)? };
-            Ok(build_outcome(&node, ActionStatus::ExecutedSemantic, start))
+            Ok(build_outcome(
+                &node,
+                ExecutionStatus::ExecutedSemantic,
+                start,
+            ))
         }
         Action::Scroll {
             target,
@@ -304,18 +327,16 @@ pub fn execute_mac_action(
                 ScrollAmount::Line => 36,
                 ScrollAmount::Page => 320,
                 ScrollAmount::Pixels(px) => *px,
-                _ => 36,
             };
             let (dy, dx) = match direction {
                 ScrollDirection::Up => (delta, 0),
                 ScrollDirection::Down => (-delta, 0),
                 ScrollDirection::Left => (0, delta),
                 ScrollDirection::Right => (0, -delta),
-                _ => (0, 0),
             };
             post_scroll_wheel(point, dy, dx)?;
             Ok(ActionOutcome {
-                status: ActionStatus::ExecutedHardwareFallback,
+                status: ExecutionStatus::ExecutedHardwareFallback,
                 resolved_target: None,
                 elapsed_ms: start.elapsed().as_millis() as u64,
             })
@@ -325,9 +346,9 @@ pub fn execute_mac_action(
                 let node = resolve_node(tgt)?;
                 focus_node(&node, "KeyPress")?;
             }
-            post_key_chord(*key, ModifierMask::empty())?;
+            post_key_chord(key, ModifierMask::empty())?;
             Ok(ActionOutcome {
-                status: ActionStatus::ExecutedHardwareFallback,
+                status: ExecutionStatus::ExecutedHardwareFallback,
                 resolved_target: None,
                 elapsed_ms: start.elapsed().as_millis() as u64,
             })
@@ -341,9 +362,27 @@ pub fn execute_mac_action(
                 let node = resolve_node(tgt)?;
                 focus_node(&node, "KeyCombo")?;
             }
-            post_key_chord(*key, *modifiers)?;
+            post_key_chord(key, *modifiers)?;
             Ok(ActionOutcome {
-                status: ActionStatus::ExecutedHardwareFallback,
+                status: ExecutionStatus::ExecutedHardwareFallback,
+                resolved_target: None,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+            })
+        }
+        Action::KeyDown { key } => {
+            let vk = key_to_cg_vk(key);
+            post_cg_key(vk, true, 0)?;
+            Ok(ActionOutcome {
+                status: ExecutionStatus::ExecutedHardwareFallback,
+                resolved_target: None,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+            })
+        }
+        Action::KeyUp { key } => {
+            let vk = key_to_cg_vk(key);
+            post_cg_key(vk, false, 0)?;
+            Ok(ActionOutcome {
+                status: ExecutionStatus::ExecutedHardwareFallback,
                 resolved_target: None,
                 elapsed_ms: start.elapsed().as_millis() as u64,
             })
@@ -351,12 +390,16 @@ pub fn execute_mac_action(
         Action::Focus { target } => {
             let node = resolve_node(target)?;
             focus_node(&node, "Focus")?;
-            Ok(build_outcome(&node, ActionStatus::ExecutedSemantic, start))
+            Ok(build_outcome(
+                &node,
+                ExecutionStatus::ExecutedSemantic,
+                start,
+            ))
         }
         Action::MouseMove { point } => {
             post_mouse_move(*point)?;
             Ok(ActionOutcome {
-                status: ActionStatus::ExecutedHardwareFallback,
+                status: ExecutionStatus::ExecutedHardwareFallback,
                 resolved_target: None,
                 elapsed_ms: start.elapsed().as_millis() as u64,
             })
@@ -368,7 +411,7 @@ pub fn execute_mac_action(
         } => {
             post_mouse_click(*point, *button, u32::from(*click_count))?;
             Ok(ActionOutcome {
-                status: ActionStatus::ExecutedHardwareFallback,
+                status: ExecutionStatus::ExecutedHardwareFallback,
                 resolved_target: None,
                 elapsed_ms: start.elapsed().as_millis() as u64,
             })
@@ -384,7 +427,7 @@ pub fn execute_mac_action(
             post_drag_and_drop(p1, p2)?;
             Ok(build_outcome(
                 &src,
-                ActionStatus::ExecutedHardwareFallback,
+                ExecutionStatus::ExecutedHardwareFallback,
                 start,
             ))
         }
@@ -427,7 +470,7 @@ pub fn execute_mac_action(
                 }
             }
             Ok(ActionOutcome {
-                status: ActionStatus::ExecutedSemantic,
+                status: ExecutionStatus::ExecutedSemantic,
                 resolved_target: None,
                 elapsed_ms: start.elapsed().as_millis() as u64,
             })
@@ -440,10 +483,10 @@ pub fn execute_mac_action(
     }
 }
 
-fn build_outcome(node: &UiNode, status: ActionStatus, start: Instant) -> ActionOutcome {
+fn build_outcome(node: &UiNode, status: ExecutionStatus, start: Instant) -> ActionOutcome {
     ActionOutcome {
         status,
-        resolved_target: Some(ResolvedTarget {
+        resolved_target: Some(ResolvedTargetInfo {
             ref_id: node.ref_id,
             stable_hash: node.stable_hash,
         }),
@@ -765,22 +808,8 @@ fn post_cg_key(vk: CGKeyCode, down: bool, flags: u64) -> OptikosResult<()> {
     Ok(())
 }
 
-fn post_key_chord(key: KeyCode, modifiers: ModifierMask) -> OptikosResult<()> {
-    let mut flags: u64 = 0;
-    if modifiers.contains(ModifierMask::SHIFT) {
-        flags |= 0x0002_0000;
-    }
-    if modifiers.contains(ModifierMask::CTRL) {
-        flags |= 0x0004_0000;
-    }
-    if modifiers.contains(ModifierMask::ALT) {
-        flags |= 0x0008_0000;
-    }
-    if modifiers.contains(ModifierMask::META) {
-        flags |= 0x0010_0000;
-    }
-
-    let vk: CGKeyCode = match key {
+fn key_to_cg_vk(key: &KeyCode) -> CGKeyCode {
+    match key {
         KeyCode::Enter => 0x24,
         KeyCode::Tab => 0x30,
         KeyCode::Space => 0x31,
@@ -807,30 +836,48 @@ fn post_key_chord(key: KeyCode, modifiers: ModifierMask) -> OptikosResult<()> {
         KeyCode::F(10) => 0x6D,
         KeyCode::F(11) => 0x67,
         KeyCode::F(12) => 0x6F,
-        KeyCode::Char(c) => {
-            if flags == 0 {
-                let mut buf = [0u8; 4];
-                return post_unicode_string(c.encode_utf8(&mut buf));
-            }
-            match c.to_ascii_lowercase() {
-                'a' => 0x00,
-                'c' => 0x08,
-                'v' => 0x09,
-                'x' => 0x07,
-                'z' => 0x06,
-                's' => 0x01,
-                'f' => 0x03,
-                'w' => 0x0D,
-                'q' => 0x0C,
-                't' => 0x11,
-                'n' => 0x2D,
-                'r' => 0x0F,
-                _ => 0x00,
-            }
-        }
+        KeyCode::Char(c) => match c.to_ascii_lowercase() {
+            'a' => 0x00,
+            'c' => 0x08,
+            'v' => 0x09,
+            'x' => 0x07,
+            'z' => 0x06,
+            's' => 0x01,
+            'f' => 0x03,
+            'w' => 0x0D,
+            'q' => 0x0C,
+            't' => 0x11,
+            'n' => 0x2D,
+            'r' => 0x0F,
+            _ => 0x00,
+        },
         _ => 0x00,
-    };
+    }
+}
 
+fn post_key_chord(key: &KeyCode, modifiers: ModifierMask) -> OptikosResult<()> {
+    let mut flags: u64 = 0;
+    if modifiers.contains(ModifierMask::SHIFT) {
+        flags |= 0x0002_0000;
+    }
+    if modifiers.contains(ModifierMask::CTRL) {
+        flags |= 0x0004_0000;
+    }
+    if modifiers.contains(ModifierMask::ALT) {
+        flags |= 0x0008_0000;
+    }
+    if modifiers.contains(ModifierMask::META) {
+        flags |= 0x0010_0000;
+    }
+
+    if let KeyCode::Char(c) = key {
+        if flags == 0 {
+            let mut buf = [0u8; 4];
+            return post_unicode_string(c.encode_utf8(&mut buf));
+        }
+    }
+
+    let vk = key_to_cg_vk(key);
     post_cg_key(vk, true, flags)?;
     post_cg_key(vk, false, flags)?;
     Ok(())
