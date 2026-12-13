@@ -261,7 +261,7 @@ impl CfRef {
     }
 
     #[must_use]
-    pub fn retained(ptr: CFTypeRef) -> Option<Self> {
+    pub unsafe fn retained(ptr: CFTypeRef) -> Option<Self> {
         if ptr.is_null() {
             None
         } else {
