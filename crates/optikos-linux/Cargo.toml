@@ -8,3 +8,8 @@ repository.workspace = true
 
 [dependencies]
 optikos-core = { path = "../optikos-core" }
+xxhash-rust.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus.workspace = true
+x11rb.workspace = true

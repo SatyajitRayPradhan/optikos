@@ -34,11 +34,8 @@ fn create_native_driver() -> OptikosResult<Box<dyn PlatformDriver>> {
 
     #[cfg(target_os = "linux")]
     {
-        return Err(OptikosError::UnsupportedOnPlatform {
-            platform: "linux",
-            operation: "optikos_engine_new".into(),
-            reason: "optikos-linux driver not yet wired into optikos-ffi".into(),
-        });
+        let drv = optikos_linux::LinuxDriver::new()?;
+        return Ok(Box::new(drv));
     }
 
     #[cfg(target_os = "macos")]
@@ -56,7 +53,6 @@ fn create_native_driver() -> OptikosResult<Box<dyn PlatformDriver>> {
         })
     }
 }
-
 unsafe fn extract_handle<'a>(engine: *const OptikosEngine) -> OptikosResult<&'a EngineHandle> {
     if engine.is_null() {
         return Err(invalid_arg("null OptikosEngine pointer"));

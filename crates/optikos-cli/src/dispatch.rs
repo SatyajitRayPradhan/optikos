@@ -1,5 +1,5 @@
 use optikos_core::driver::PlatformDriver;
-use optikos_core::error::{OptikosError, OptikosResult};
+use optikos_core::error::OptikosResult;
 
 /// Instantiates the active native OS `PlatformDriver` selected at compile time (SPEC §2.2, §2.3).
 pub fn create_platform_driver() -> OptikosResult<Box<dyn PlatformDriver>> {
@@ -11,11 +11,8 @@ pub fn create_platform_driver() -> OptikosResult<Box<dyn PlatformDriver>> {
 
     #[cfg(target_os = "linux")]
     {
-        return Err(OptikosError::UnsupportedOnPlatform {
-            platform: "linux",
-            operation: "create_platform_driver".into(),
-            reason: "optikos-linux driver not yet wired into dispatcher".into(),
-        });
+        let driver = optikos_linux::LinuxDriver::new()?;
+        return Ok(Box::new(driver));
     }
 
     #[cfg(target_os = "macos")]
@@ -26,7 +23,7 @@ pub fn create_platform_driver() -> OptikosResult<Box<dyn PlatformDriver>> {
 
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
-        Err(OptikosError::UnsupportedOnPlatform {
+        Err(optikos_core::error::OptikosError::UnsupportedOnPlatform {
             platform: std::env::consts::OS,
             operation: "create_platform_driver".into(),
             reason: "unsupported target operating system".into(),
