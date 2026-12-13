@@ -43,11 +43,8 @@ fn create_native_driver() -> OptikosResult<Box<dyn PlatformDriver>> {
 
     #[cfg(target_os = "macos")]
     {
-        return Err(OptikosError::UnsupportedOnPlatform {
-            platform: "macos",
-            operation: "optikos_engine_new".into(),
-            reason: "optikos-mac driver not yet wired into optikos-ffi".into(),
-        });
+        let drv = optikos_mac::MacDriver::new()?;
+        return Ok(Box::new(drv));
     }
 
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]

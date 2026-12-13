@@ -20,11 +20,8 @@ pub fn create_platform_driver() -> OptikosResult<Box<dyn PlatformDriver>> {
 
     #[cfg(target_os = "macos")]
     {
-        return Err(OptikosError::UnsupportedOnPlatform {
-            platform: "macos",
-            operation: "create_platform_driver".into(),
-            reason: "optikos-mac driver not yet wired into dispatcher".into(),
-        });
+        let driver = optikos_mac::MacDriver::new()?;
+        return Ok(Box::new(driver));
     }
 
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
