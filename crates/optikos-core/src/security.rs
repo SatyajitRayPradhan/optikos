@@ -4,9 +4,10 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use regex::RegexSet;
 use serde::{Deserialize, Serialize};
 
 use crate::capabilities::Capabilities;
@@ -95,6 +96,9 @@ pub struct AccessControlPolicy {
     pub readonly_processes: Vec<String>,
     /// Optional allowlist of field names exempt from keyword-heuristic redaction.
     pub redaction_allowlist: Vec<String>,
+    /// When `true`, scans editable text values against compiled secret regex signatures (SPEC §8.1.A.3).
+    #[serde(default)]
+    pub redact_secret_patterns: bool,
 }
 
 impl Default for AccessControlPolicy {
@@ -115,6 +119,7 @@ impl Default for AccessControlPolicy {
             allowed_processes: Vec::new(),
             readonly_processes: Vec::new(),
             redaction_allowlist: Vec::new(),
+            redact_secret_patterns: false,
         }
     }
 }
@@ -316,10 +321,7 @@ pub fn is_destructive_label(label: &str) -> bool {
 /// Sanitizes an extracted subtree in-place: enforces hard field byte ceilings, tags
 /// `Role::Document` subtrees as `UntrustedContent`, and applies mandatory multi-signal
 /// credential redaction before any node leaves `optikos-core` (SPEC §8.1, §8.4.B).
-pub fn sanitize_and_redact_tree(
-    roots: &mut [UiNode],
-    policy: &AccessControlPolicy,
-) {
+pub fn sanitize_and_redact_tree(roots: &mut [UiNode], policy: &AccessControlPolicy) {
     for root in roots {
         sanitize_node(root, policy, ContentProvenance::TrustedChrome);
     }
@@ -400,6 +402,14 @@ fn is_sensitive_node(node: &UiNode, policy: &AccessControlPolicy) -> bool {
         }
     }
 
+    if policy.redact_secret_patterns {
+        if let Some(NodeValue::Text { text, .. }) = node.value.as_ref() {
+            if contains_secret_pattern(text) {
+                return true;
+            }
+        }
+    }
+
     false
 }
 
@@ -420,6 +430,26 @@ fn contains_credential_keyword(lower_text: &str) -> bool {
         "recovery_code",
     ];
     KEYWORDS.iter().any(|kw| lower_text.contains(kw))
+}
+
+/// Linear-time compiled `RegexSet` scanner for PEM private key headers, bearer tokens,
+/// and high-entropy API key prefixes inside editable text values (SPEC §8.1.A.3).
+fn contains_secret_pattern(text: &str) -> bool {
+    static SECRET_REGEX_SET: OnceLock<RegexSet> = OnceLock::new();
+    let set = SECRET_REGEX_SET.get_or_init(|| {
+        RegexSet::new([
+            // PEM private key header/footer
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
+            // Bearer authorization token
+            r"\bBearer\s+[A-Za-z0-9\-._~+/]+=*",
+            // Common high-entropy API key prefixes (OpenAI/Stripe, GitHub, AWS)
+            r"\bsk-[A-Za-z0-9_-]{8,}",
+            r"\bghp_[A-Za-z0-9]{8,}",
+            r"\bAKIA[0-9A-Z]{8,}",
+        ])
+            .expect("secret pattern RegexSet must compile")
+    });
+    set.is_match(text)
 }
 
 fn truncate_utf8_in_place(s: &mut String, max_bytes: usize) {
@@ -489,6 +519,35 @@ mod tests {
             field.platform_meta.as_ref().map(|m| m.provenance),
             Some(ContentProvenance::UntrustedContent)
         );
+    }
+
+    #[test]
+    fn redacts_secret_patterns_when_policy_enabled() {
+        let samples = [
+            "token: ghp_1234567890abcdef",
+            "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA",
+        ];
+
+        let policy = AccessControlPolicy {
+            redact_secret_patterns: true,
+            ..AccessControlPolicy::default()
+        };
+
+        for sample in samples {
+            let mut field = UiNode::new(Role::TextArea, Capabilities::EDITABLE);
+            field.name = Some("Notes".into());
+            field.value = Some(NodeValue::text(sample));
+
+            let mut roots = vec![field];
+            sanitize_and_redact_tree(&mut roots, &policy);
+
+            assert!(roots[0].capabilities.contains(Capabilities::PASSWORD));
+            assert_eq!(
+                roots[0].value.as_ref().and_then(NodeValue::as_text),
+                Some(REDACTED_VALUE)
+            );
+        }
     }
 
     #[test]

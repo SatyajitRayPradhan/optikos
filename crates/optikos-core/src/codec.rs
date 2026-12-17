@@ -1,4 +1,4 @@
-use std::fmt::{self, Write as _};
+use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
@@ -7,6 +7,13 @@ use crate::diff::{DeltaOp, SnapshotDelta};
 use crate::error::{OptikosError, OptikosResult};
 use crate::node::{ContentProvenance, NodeValue, ToggleState, UiNode, REDACTED_VALUE};
 use crate::snapshot::UiSnapshot;
+
+/// Binary wire frame magic bytes (`"OPTK"`) (SPEC §9.1.A).
+pub const BINARY_FRAME_MAGIC: &[u8; 4] = b"OPTK";
+/// Current binary wire frame schema version (SPEC §9.1.A).
+pub const BINARY_FRAME_SCHEMA_VERSION: u16 = 1;
+/// Fixed header size: 4 (magic) + 2 (schema_version) + 4 (byte_len) + 4 (crc32) = 14 bytes.
+pub const BINARY_FRAME_HEADER_LEN: usize = 14;
 
 /// Wire serialization format selector (SPEC §9.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -336,37 +343,59 @@ fn apply_token_budget(output: &mut String, max_tokens: usize) {
     output.push_str(NOTICE);
 }
 
-/// Encodes a serializable payload into a length-prefixed binary wire frame
-/// (`[0x4F, 0x50, 0x54, 0x4B]` `"OPTK"` magic + `u32` big-endian payload length + JSON bytes)
-/// for low-overhead IPC/FFI transport (SPEC §9.1.C).
+/// Encodes a serializable payload into a versioned, checksummed binary wire frame:
+/// `[4B magic "OPTK"][2B schema_version LE][4B byte_len LE][4B crc32 LE][MessagePack body]`
+/// for low-overhead IPC/FFI transport (SPEC §9.1.A).
+// Inside encode_binary_frame:
 pub fn encode_binary_frame<T: Serialize>(payload: &T) -> OptikosResult<Vec<u8>> {
-    const MAGIC: &[u8; 4] = b"OPTK";
-    let body = serde_json::to_vec(payload)
+    let body = rmp_serde::to_vec_named(payload)
         .map_err(|e| OptikosError::Codec(format!("binary frame encode failed: {e}")))?;
     let len = u32::try_from(body.len())
         .map_err(|_| OptikosError::Codec("binary frame exceeds u32::MAX bytes".into()))?;
+    let crc = crc32fast::hash(&body);
 
-    let mut frame = Vec::with_capacity(8 + body.len());
-    frame.extend_from_slice(MAGIC);
-    frame.extend_from_slice(&len.to_be_bytes());
+    let mut frame = Vec::with_capacity(BINARY_FRAME_HEADER_LEN + body.len());
+    frame.extend_from_slice(BINARY_FRAME_MAGIC);
+    frame.extend_from_slice(&BINARY_FRAME_SCHEMA_VERSION.to_le_bytes());
+    frame.extend_from_slice(&len.to_le_bytes());
+    frame.extend_from_slice(&crc.to_le_bytes());
     frame.extend_from_slice(&body);
     Ok(frame)
 }
 
-/// Decodes a length-prefixed `"OPTK"` binary wire frame back into `T`.
+/// Decodes and CRC32-verifies a versioned `"OPTK"` binary wire frame back into `T` (SPEC §9.1.A).
 pub fn decode_binary_frame<T: for<'de> Deserialize<'de>>(frame: &[u8]) -> OptikosResult<T> {
-    if frame.len() < 8 || &frame[0..4] != b"OPTK" {
+    if frame.len() < BINARY_FRAME_HEADER_LEN || &frame[0..4] != BINARY_FRAME_MAGIC {
         return Err(OptikosError::Codec("invalid OPTK binary frame header".into()));
     }
-    let declared_len = u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]) as usize;
-    if frame.len() < 8 + declared_len {
+
+    let version = u16::from_le_bytes([frame[4], frame[5]]);
+    if version != BINARY_FRAME_SCHEMA_VERSION {
         return Err(OptikosError::Codec(format!(
-            "truncated OPTK frame: expected {} bytes, got {}",
-            8 + declared_len,
+            "unsupported OPTK schema version: expected {BINARY_FRAME_SCHEMA_VERSION}, got {version}"
+        )));
+    }
+
+    let declared_len = u32::from_le_bytes([frame[6], frame[7], frame[8], frame[9]]) as usize;
+    let declared_crc = u32::from_le_bytes([frame[10], frame[11], frame[12], frame[13]]);
+
+    let total_expected = BINARY_FRAME_HEADER_LEN + declared_len;
+    if frame.len() < total_expected {
+        return Err(OptikosError::Codec(format!(
+            "truncated OPTK frame: expected {total_expected} bytes, got {}",
             frame.len()
         )));
     }
-    serde_json::from_slice(&frame[8..8 + declared_len])
+
+    let body = &frame[BINARY_FRAME_HEADER_LEN..total_expected];
+    let actual_crc = crc32fast::hash(body);
+    if actual_crc != declared_crc {
+        return Err(OptikosError::Codec(format!(
+            "OPTK frame CRC32 mismatch: expected 0x{declared_crc:08x}, got 0x{actual_crc:08x}"
+        )));
+    }
+
+    rmp_serde::from_slice(body)
         .map_err(|e| OptikosError::Codec(format!("binary frame decode failed: {e}")))
 }
 
@@ -412,11 +441,16 @@ mod tests {
     }
 
     #[test]
-    fn binary_frame_roundtrips_cleanly() {
+    fn binary_frame_roundtrips_and_detects_corruption() {
         let snap = UiSnapshot::new(3, 999, "linux", CaptureScope::Desktop);
-        let frame = encode_binary_frame(&snap).unwrap();
+        let mut frame = encode_binary_frame(&snap).unwrap();
         let decoded: UiSnapshot = decode_binary_frame(&frame).unwrap();
         assert_eq!(decoded.snapshot_id, 3);
         assert_eq!(decoded.os, "linux");
+
+        // Flip a payload byte -> CRC32 must reject it.
+        let last = frame.len() - 1;
+        frame[last] ^= 0xff;
+        assert!(decode_binary_frame::<UiSnapshot>(&frame).is_err());
     }
 }

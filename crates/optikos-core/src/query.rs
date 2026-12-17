@@ -1,6 +1,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::capabilities::Capabilities;
@@ -9,6 +10,9 @@ use crate::geometry::BoundingBox;
 use crate::node::{NodeValue, UiNode, REDACTED_VALUE};
 use crate::role::Role;
 use crate::snapshot::UiSnapshot;
+
+/// Maximum allowed character length for `/regex/` selector patterns (SPEC §5.3.B).
+pub const MAX_REGEX_PATTERN_LEN: usize = 256;
 
 /// Dual-mode target address accepted by actions and subtree queries (SPEC §5.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +75,8 @@ pub enum StringOp {
     StartsWith,
     /// Case-insensitive suffix match (`$=`).
     EndsWith,
+    /// Linear-time regular expression match (`/regex/`), capped at 256 chars (SPEC §5.3.B).
+    Regex,
 }
 
 impl StringOp {
@@ -89,6 +95,9 @@ impl StringOp {
             Self::EndsWith => candidate
                 .to_ascii_lowercase()
                 .ends_with(&pattern.to_ascii_lowercase()),
+            Self::Regex => Regex::new(pattern)
+                .map(|re| re.is_match(candidate))
+                .unwrap_or(false),
         }
     }
 }
@@ -309,13 +318,25 @@ fn matches_with_ancestors(node: &UiNode, expr: &SelectorExpr, ancestors: &[&UiNo
 }
 
 fn extract_positional_suffix(input: &str) -> OptikosResult<(&str, Option<PositionalFilter>)> {
-    // Only split on `:first`, `:last`, `:nth(...)`, `:limit(...)` outside quoted strings.
+    // Only split on `:first`, `:last`, `:nth(...)`, `:limit(...)` outside quoted strings and regexes.
     let mut in_quotes = false;
+    let mut in_regex = false;
+    let mut escaped = false;
     let mut colon_pos = None;
     for (idx, ch) in input.char_indices() {
-        if ch == '"' {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if (in_quotes || in_regex) && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' && !in_regex {
             in_quotes = !in_quotes;
-        } else if ch == ':' && !in_quotes {
+        } else if ch == '/' && !in_quotes {
+            in_regex = !in_regex;
+        } else if ch == ':' && !in_quotes && !in_regex {
             colon_pos = Some(idx);
         }
     }
@@ -363,6 +384,7 @@ fn extract_positional_suffix(input: &str) -> OptikosResult<(&str, Option<Positio
 enum TokenKind {
     Ident(String),
     Str(String),
+    Regex(String),
     LParen,
     RParen,
     LBracket,
@@ -430,6 +452,57 @@ fn tokenize(input: &str) -> OptikosResult<Vec<Token>> {
             tokens.push(Token {
                 kind: TokenKind::Str(val.clone()),
                 lexeme: val,
+                offset: start,
+            });
+            continue;
+        }
+
+        if ch == '/' {
+            i += 1;
+            let mut pattern = String::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                let c = input[i..].chars().next().unwrap();
+                if c == '\\' && i + 1 < bytes.len() {
+                    i += 1;
+                    let esc = input[i..].chars().next().unwrap();
+                    if esc != '/' {
+                        pattern.push('\\');
+                    }
+                    pattern.push(esc);
+                    i += esc.len_utf8();
+                } else if c == '/' {
+                    i += 1;
+                    closed = true;
+                    break;
+                } else {
+                    pattern.push(c);
+                    i += c.len_utf8();
+                }
+            }
+            if !closed {
+                return Err(OptikosError::InvalidSelector {
+                    offset: start,
+                    reason: "unterminated regex literal".into(),
+                });
+            }
+            if pattern.chars().count() > MAX_REGEX_PATTERN_LEN {
+                return Err(OptikosError::InvalidSelector {
+                    offset: start,
+                    reason: format!(
+                        "regex pattern exceeds maximum length of {MAX_REGEX_PATTERN_LEN} characters"
+                    ),
+                });
+            }
+            if let Err(err) = Regex::new(&pattern) {
+                return Err(OptikosError::InvalidSelector {
+                    offset: start,
+                    reason: format!("invalid regex pattern '/{pattern}/': {err}"),
+                });
+            }
+            tokens.push(Token {
+                kind: TokenKind::Regex(pattern.clone()),
+                lexeme: format!("/{pattern}/"),
                 offset: start,
             });
             continue;
@@ -608,22 +681,22 @@ impl<'a> Parser<'a> {
 
         match field.to_ascii_lowercase().as_str() {
             "role" => self.parse_role_predicate(tok.offset),
-            "name" => Ok(SelectorExpr::Atom(Predicate::Name(
-                self.parse_string_op()?,
-                self.parse_string_literal()?,
-            ))),
-            "value" => Ok(SelectorExpr::Atom(Predicate::Value(
-                self.parse_string_op()?,
-                self.parse_string_literal()?,
-            ))),
-            "description" => Ok(SelectorExpr::Atom(Predicate::Description(
-                self.parse_string_op()?,
-                self.parse_string_literal()?,
-            ))),
-            "id" => Ok(SelectorExpr::Atom(Predicate::AutomationId(
-                self.parse_string_op()?,
-                self.parse_string_literal()?,
-            ))),
+            "name" => {
+                let (op, val) = self.parse_string_op_and_value()?;
+                Ok(SelectorExpr::Atom(Predicate::Name(op, val)))
+            }
+            "value" => {
+                let (op, val) = self.parse_string_op_and_value()?;
+                Ok(SelectorExpr::Atom(Predicate::Value(op, val)))
+            }
+            "description" => {
+                let (op, val) = self.parse_string_op_and_value()?;
+                Ok(SelectorExpr::Atom(Predicate::Description(op, val)))
+            }
+            "id" => {
+                let (op, val) = self.parse_string_op_and_value()?;
+                Ok(SelectorExpr::Atom(Predicate::AutomationId(op, val)))
+            }
             "cap" => self.parse_cap_predicate(tok.offset),
             "bounds" => self.parse_bounds_predicate(tok.offset),
             _ => Err(OptikosError::InvalidSelector {
@@ -631,6 +704,21 @@ impl<'a> Parser<'a> {
                 reason: format!("unknown predicate field '{field}'"),
             }),
         }
+    }
+
+    fn parse_string_op_and_value(&mut self) -> OptikosResult<(StringOp, String)> {
+        if let Some(Token {
+                        kind: TokenKind::Regex(pat),
+                        ..
+                    }) = self.peek()
+        {
+            let pat = pat.clone();
+            self.next();
+            return Ok((StringOp::Regex, pat));
+        }
+        let op = self.parse_string_op()?;
+        let val = self.parse_string_literal()?;
+        Ok((op, val))
     }
 
     fn parse_role_predicate(&mut self, offset: usize) -> OptikosResult<SelectorExpr> {
@@ -771,27 +859,108 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_bounds_predicate(&mut self, offset: usize) -> OptikosResult<SelectorExpr> {
-        let Some(is_tok) = self.next() else {
+        let Some(first_tok) = self.next() else {
             return Err(OptikosError::InvalidSelector {
                 offset,
-                reason: "expected 'is visible' after 'bounds'".into(),
+                reason: "expected 'is visible' or 'within(x,y,w,h)' after 'bounds'".into(),
             });
         };
-        if !matches!(&is_tok.kind, TokenKind::Ident(s) if s.eq_ignore_ascii_case("is")) {
+
+        if matches!(&first_tok.kind, TokenKind::Ident(s) if s.eq_ignore_ascii_case("within")) {
+            return self.parse_bounds_within(first_tok.offset);
+        }
+
+        if !matches!(&first_tok.kind, TokenKind::Ident(s) if s.eq_ignore_ascii_case("is")) {
             return Err(OptikosError::InvalidSelector {
-                offset: is_tok.offset,
-                reason: format!("expected 'is', found '{}'", is_tok.lexeme),
+                offset: first_tok.offset,
+                reason: format!("expected 'is' or 'within', found '{}'", first_tok.lexeme),
             });
         }
+
         let target = self.parse_string_literal()?;
         if target.eq_ignore_ascii_case("visible") {
             Ok(SelectorExpr::Atom(Predicate::BoundsVisible))
+        } else if target.eq_ignore_ascii_case("within") {
+            self.parse_bounds_within(first_tok.offset)
         } else {
             Err(OptikosError::InvalidSelector {
-                offset: is_tok.offset,
+                offset: first_tok.offset,
                 reason: format!("unsupported bounds predicate '{target}'"),
             })
         }
+    }
+
+    fn parse_bounds_within(&mut self, offset: usize) -> OptikosResult<SelectorExpr> {
+        let open = self.next();
+        if !matches!(open.map(|t| &t.kind), Some(TokenKind::LParen)) {
+            return Err(OptikosError::InvalidSelector {
+                offset,
+                reason: "expected '(' after 'within'".into(),
+            });
+        }
+
+        let x = self.parse_i32_arg("x", offset)?;
+        self.expect_comma(offset)?;
+        let y = self.parse_i32_arg("y", offset)?;
+        self.expect_comma(offset)?;
+        let width = self.parse_u32_arg("width", offset)?;
+        self.expect_comma(offset)?;
+        let height = self.parse_u32_arg("height", offset)?;
+
+        match self.next() {
+            Some(t) if t.kind == TokenKind::RParen => Ok(SelectorExpr::Atom(
+                Predicate::BoundsWithin {
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+            )),
+            other => Err(OptikosError::InvalidSelector {
+                offset: other.map_or(offset, |t| t.offset),
+                reason: "expected ')' after within(x,y,w,h)".into(),
+            }),
+        }
+    }
+
+    fn expect_comma(&mut self, offset: usize) -> OptikosResult<()> {
+        match self.next() {
+            Some(t) if t.kind == TokenKind::Comma => Ok(()),
+            other => Err(OptikosError::InvalidSelector {
+                offset: other.map_or(offset, |t| t.offset),
+                reason: "expected ',' in within(x,y,w,h)".into(),
+            }),
+        }
+    }
+
+    fn parse_i32_arg(&mut self, label: &str, fallback_offset: usize) -> OptikosResult<i32> {
+        let Some(tok) = self.next() else {
+            return Err(OptikosError::InvalidSelector {
+                offset: fallback_offset,
+                reason: format!("expected integer '{label}' in within(x,y,w,h)"),
+            });
+        };
+        tok.lexeme
+            .parse::<i32>()
+            .map_err(|_| OptikosError::InvalidSelector {
+                offset: tok.offset,
+                reason: format!("invalid integer '{label}' value '{}'", tok.lexeme),
+            })
+    }
+
+    fn parse_u32_arg(&mut self, label: &str, fallback_offset: usize) -> OptikosResult<u32> {
+        let Some(tok) = self.next() else {
+            return Err(OptikosError::InvalidSelector {
+                offset: fallback_offset,
+                reason: format!("expected unsigned integer '{label}' in within(x,y,w,h)"),
+            });
+        };
+        tok.lexeme
+            .parse::<u32>()
+            .map_err(|_| OptikosError::InvalidSelector {
+                offset: tok.offset,
+                reason: format!("invalid unsigned integer '{label}' value '{}'", tok.lexeme),
+            })
     }
 }
 
@@ -856,6 +1025,29 @@ mod tests {
         let results = query.evaluate(&snap);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].ref_id, 3);
+    }
+
+    #[test]
+    fn parses_and_evaluates_regex_and_bounds_within() {
+        let mut snap = UiSnapshot::new(1, 1000, "windows", CaptureScope::ActiveWindow);
+        let mut inside = UiNode::new(Role::Button, Capabilities::CLICKABLE);
+        inside.ref_id = 1;
+        inside.name = Some("Invoice #42".into());
+        inside.bounds = Some(BoundingBox::from_physical(100, 100, 80, 40, 1.0));
+
+        let mut outside = UiNode::new(Role::Button, Capabilities::CLICKABLE);
+        outside.ref_id = 2;
+        outside.name = Some("Invoice #99".into());
+        outside.bounds = Some(BoundingBox::from_physical(500, 500, 80, 40, 1.0));
+
+        snap.roots = vec![inside, outside];
+
+        let query =
+            SelectorQuery::parse(r#"role=Button && name /^Invoice #\d+$/ && bounds within(0, 0, 300, 300)"#)
+                .unwrap();
+        let results = query.evaluate(&snap);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].ref_id, 1);
     }
 
     #[test]
