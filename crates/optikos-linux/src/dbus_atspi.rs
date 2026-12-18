@@ -227,8 +227,10 @@ mod linux_impl {
 
     const REGISTRY_DEST: &str = "org.a11y.atspi.Registry";
     const ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
+    const CACHE_PATH: &str = "/org/a11y/atspi/cache";
     const IFACE_ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
     const IFACE_ACTION: &str = "org.a11y.atspi.Action";
+    const IFACE_CACHE: &str = "org.a11y.atspi.Cache";
     const IFACE_COMPONENT: &str = "org.a11y.atspi.Component";
     const IFACE_EDITABLE_TEXT: &str = "org.a11y.atspi.EditableText";
     const IFACE_SELECTION: &str = "org.a11y.atspi.Selection";
@@ -239,6 +241,94 @@ mod linux_impl {
     const COORD_TYPE_SCREEN: u32 = 0;
     /// `ATSPI_SCROLL_ANYWHERE = 6`
     const SCROLL_ANYWHERE: u32 = 6;
+
+    /// Raw tuple layout returned by `org.a11y.atspi.Cache.GetItems`:
+    /// `a((so)(so)(so)iiassusau)`
+    type AtspiCacheItem = (
+        (String, OwnedObjectPath),
+        (String, OwnedObjectPath),
+        (String, OwnedObjectPath),
+        i32,
+        i32,
+        Vec<String>,
+        String,
+        u32,
+        String,
+        Vec<u32>,
+    );
+
+    #[derive(Debug, Clone)]
+    struct CachedNodeData {
+        interfaces: Vec<String>,
+        name: Option<String>,
+        description: Option<String>,
+        role: u32,
+        states: Vec<u32>,
+    }
+
+    fn fetch_cache_items(
+        conn: &Connection,
+        bus_name: &str,
+    ) -> HashMap<(String, String), CachedNodeData> {
+        let mut map = HashMap::new();
+        let Ok(proxy) = Proxy::new(conn, bus_name, CACHE_PATH, IFACE_CACHE) else {
+            return map;
+        };
+        let Ok(items) = proxy.call::<_, _, Vec<AtspiCacheItem>>("GetItems", &()) else {
+            return map;
+        };
+
+        for (
+            (obj_bus, obj_path),
+            _app,
+            _parent,
+            _index,
+            _child_count,
+            interfaces,
+            name,
+            role,
+            description,
+            states,
+        ) in items
+        {
+            let resolved_bus = if obj_bus.is_empty() {
+                bus_name.to_owned()
+            } else {
+                obj_bus
+            };
+            let p_str = obj_path.as_str();
+            if p_str.is_empty() || p_str == "/org/a11y/atspi/null" {
+                continue;
+            }
+            let norm_name = {
+                let t = name.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_owned())
+                }
+            };
+            let norm_desc = {
+                let t = description.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_owned())
+                }
+            };
+            map.insert(
+                (resolved_bus, p_str.to_owned()),
+                CachedNodeData {
+                    interfaces,
+                    name: norm_name,
+                    description: norm_desc,
+                    role,
+                    states,
+                },
+            );
+        }
+        map
+    }
 
     pub fn resolve_atspi_bus_address() -> Result<String, String> {
         if let Ok(env_addr) = std::env::var("AT_SPI_BUS_ADDRESS") {
@@ -494,6 +584,8 @@ mod linux_impl {
                 }
             }
 
+            let app_cache = fetch_cache_items(&conn, &app.bus_name);
+
             let top_windows = match fetch_children(&conn, &app.bus_name, &app.object_path) {
                 Ok(w) => w,
                 Err(_) => continue,
@@ -518,9 +610,13 @@ mod linux_impl {
                     }
                 }
 
-                let title =
-                    fetch_string_prop(&conn, &win_ref.bus_name, &win_ref.object_path, "Name")
-                        .unwrap_or_default();
+                let win_cached = app_cache.get(&(win_ref.bus_name.clone(), win_ref.object_path.clone()));
+                let title = win_cached
+                    .and_then(|c| c.name.clone())
+                    .or_else(|| {
+                        fetch_string_prop(&conn, &win_ref.bus_name, &win_ref.object_path, "Name")
+                    })
+                    .unwrap_or_default();
 
                 if let CaptureScope::AppNameOrTitle(pattern) = scope {
                     let pat = pattern.trim().to_ascii_lowercase();
@@ -531,7 +627,9 @@ mod linux_impl {
                     }
                 }
 
-                let win_states = fetch_states(&conn, &win_ref.bus_name, &win_ref.object_path);
+                let win_states = win_cached
+                    .map(|c| c.states.clone())
+                    .unwrap_or_else(|| fetch_states(&conn, &win_ref.bus_name, &win_ref.object_path));
                 let mut dummy_role = Role::Window;
                 let win_caps = map_atspi_states(&win_states, &mut dummy_role);
                 let is_focused = win_caps.contains(Capabilities::FOCUSED);
@@ -579,6 +677,7 @@ mod linux_impl {
                     displays,
                     deadline,
                     &mut visited,
+                    &app_cache,
                     &mut batch,
                 ) {
                     batch.roots.push(root_node);
@@ -625,6 +724,7 @@ mod linux_impl {
         displays: &[DisplayInfo],
         deadline: Instant,
         visited: &mut HashSet<(String, String)>,
+        app_cache: &HashMap<(String, String), CachedNodeData>,
         batch: &mut AtspiCaptureBatch,
     ) -> Option<UiNode> {
         if depth > options.max_depth
@@ -635,7 +735,8 @@ mod linux_impl {
             return None;
         }
 
-        if !visited.insert((obj.bus_name.clone(), obj.object_path.clone())) {
+        let key = (obj.bus_name.clone(), obj.object_path.clone());
+        if !visited.insert(key.clone()) {
             return None;
         }
 
@@ -644,16 +745,30 @@ mod linux_impl {
             .live_handles
             .insert((root_idx, path.clone()), obj.clone());
 
-        let atspi_role = fetch_role(conn, &obj.bus_name, &obj.object_path);
+        let (atspi_role, states, interfaces, name, description) =
+            if let Some(cached) = app_cache.get(&key) {
+                (
+                    cached.role,
+                    cached.states.clone(),
+                    cached.interfaces.clone(),
+                    cached.name.clone(),
+                    cached.description.clone(),
+                )
+            } else {
+                (
+                    fetch_role(conn, &obj.bus_name, &obj.object_path),
+                    fetch_states(conn, &obj.bus_name, &obj.object_path),
+                    fetch_interfaces(conn, &obj.bus_name, &obj.object_path),
+                    fetch_string_prop(conn, &obj.bus_name, &obj.object_path, "Name"),
+                    fetch_string_prop(conn, &obj.bus_name, &obj.object_path, "Description"),
+                )
+            };
+
         let (mut role, role_caps) = map_atspi_role(atspi_role);
-        let states = fetch_states(conn, &obj.bus_name, &obj.object_path);
         let state_caps = map_atspi_states(&states, &mut role);
-        let interfaces = fetch_interfaces(conn, &obj.bus_name, &obj.object_path);
         let iface_caps = capabilities_from_interfaces(&interfaces);
 
         let caps = role_caps | state_caps | iface_caps;
-        let name = fetch_string_prop(conn, &obj.bus_name, &obj.object_path, "Name");
-        let description = fetch_string_prop(conn, &obj.bus_name, &obj.object_path, "Description");
         let value =
             fetch_node_value(conn, &obj.bus_name, &obj.object_path, role, caps, &interfaces);
         let bounds = fetch_extents(conn, &obj.bus_name, &obj.object_path, displays);
@@ -695,6 +810,7 @@ mod linux_impl {
                         displays,
                         deadline,
                         visited,
+                        app_cache,
                         batch,
                     ) {
                         node.children.push(child_node);

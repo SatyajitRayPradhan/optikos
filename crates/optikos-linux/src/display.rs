@@ -120,7 +120,7 @@ pub fn scale_factor_at(displays: &[DisplayInfo], x: i32, y: i32) -> f32 {
 #[cfg(target_os = "linux")]
 fn query_x11_randr_displays() -> Option<Vec<DisplayInfo>> {
     use x11rb::connection::Connection;
-    use x11rb::protocol::randr::{ConnectionExt as RandrExt, ModeFlag};
+    use x11rb::protocol::randr::ConnectionExt as RandrExt;
 
     let (conn, screen_num) = x11rb::connect(None).ok()?;
     let screen = conn.setup().roots.get(screen_num)?;
@@ -156,7 +156,7 @@ fn query_x11_randr_displays() -> Option<Vec<DisplayInfo>> {
             continue;
         }
 
-        // Check if mode is doubled/interlaced; otherwise compute physical DPI scale if mm reported.
+        // Compute physical DPI scale if mm reported.
         let mut scale = env_scale;
         if (env_scale - 1.0).abs() < f32::EPSILON && out_info.mm_width > 0 {
             let dpi = (f32::from(crtc.width) * 25.4) / (out_info.mm_width as f32);
@@ -167,7 +167,6 @@ fn query_x11_randr_displays() -> Option<Vec<DisplayInfo>> {
             }
         }
 
-        let _ = ModeFlag::INTERLACE;
         let name = String::from_utf8_lossy(&out_info.name).into_owned();
         let id = if name.is_empty() {
             format!("x11-output-{output}")

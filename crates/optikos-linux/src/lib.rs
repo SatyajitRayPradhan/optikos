@@ -40,7 +40,8 @@ use display::{query_displays, SessionKind};
 use events::subscribe_atspi_events;
 use input::{
     drag_and_drop, is_hardware_input_available, key_combo, key_transition, mouse_click_at,
-    mouse_move, scroll_wheel, type_unicode_text,
+    mouse_move, scroll_wheel, type_unicode_text, window_activate, window_close, window_maximize,
+    window_minimize, window_restore,
 };
 
 struct LinuxDriverState {
@@ -55,7 +56,7 @@ struct LinuxDriverState {
 }
 
 /// Native Linux accessibility driver backed by AT-SPI2 D-Bus (`zbus`) and X11/Wayland
-/// input synthesis (`x11rb` `XTEST` / XDG portal diagnostics, SPEC §10.2).
+/// input synthesis (`x11rb` `XTEST` / EWMH / XDG portal diagnostics, SPEC §10.2).
 pub struct LinuxDriver {
     state: Mutex<LinuxDriverState>,
 }
@@ -418,9 +419,21 @@ impl PlatformDriver for LinuxDriver {
             }
         }
 
+        let drag_dest = if let Action::DragAndDrop { destination, .. } = action {
+            let guard = self.lock_state();
+            Some(guard.registry.resolve_target(
+                destination,
+                options.expected_snapshot_id,
+                options.allow_first_match,
+            )?)
+        } else {
+            None
+        };
+
         let status = dispatch_targeted_action(
             session,
             &resolved,
+            drag_dest.as_ref(),
             live_obj.as_ref(),
             action,
             options,
@@ -500,15 +513,11 @@ fn dispatch_global_action(
         Action::KeyCombo { modifiers, key, .. } => key_combo(session, *modifiers, key),
         Action::KeyDown { key } => key_transition(session, key, true),
         Action::KeyUp { key } => key_transition(session, key, false),
-        Action::ActivateWindow { .. }
-        | Action::MinimizeWindow { .. }
-        | Action::MaximizeWindow { .. }
-        | Action::RestoreWindow { .. }
-        | Action::CloseWindow { .. } => Err(OptikosError::UnsupportedOnPlatform {
-            platform: "linux",
-            operation: action.verb_tag().into(),
-            reason: "window-manager state actions require an X11 EWMH window handle".into(),
-        }),
+        Action::ActivateWindow { window_id } => window_activate(session, *window_id),
+        Action::MinimizeWindow { window_id } => window_minimize(session, *window_id),
+        Action::MaximizeWindow { window_id } => window_maximize(session, *window_id),
+        Action::RestoreWindow { window_id } => window_restore(session, *window_id),
+        Action::CloseWindow { window_id } => window_close(session, *window_id),
         _ => Err(OptikosError::InvalidArgument(format!(
             "action '{}' requires a valid NodeTarget",
             action.verb_tag()
@@ -519,6 +528,7 @@ fn dispatch_global_action(
 fn dispatch_targeted_action(
     session: SessionKind,
     resolved: &UiNode,
+    drag_dest: Option<&UiNode>,
     live_obj: Option<&AtspiObjectRef>,
     action: &Action,
     options: &ActionOptions,
@@ -707,6 +717,7 @@ fn dispatch_targeted_action(
         } => dispatch_targeted_action(
             session,
             resolved,
+            None,
             live_obj,
             &Action::SetText {
                 target: NodeTarget::RefId(resolved.ref_id),
@@ -720,6 +731,7 @@ fn dispatch_targeted_action(
         Action::ClearText { .. } => dispatch_targeted_action(
             session,
             resolved,
+            None,
             live_obj,
             &Action::SetText {
                 target: NodeTarget::RefId(resolved.ref_id),
@@ -777,8 +789,14 @@ fn dispatch_targeted_action(
         }
 
         Action::DragAndDrop { .. } => {
-            let pt = require_bounds_center(resolved)?;
-            drag_and_drop(session, pt, pt)?;
+            let src_pt = require_bounds_center(resolved)?;
+            let dest_node = drag_dest.ok_or_else(|| {
+                OptikosError::InvalidArgument(
+                    "DragAndDrop requires a resolved destination node".into(),
+                )
+            })?;
+            let dst_pt = require_bounds_center(dest_node)?;
+            drag_and_drop(session, src_pt, dst_pt)?;
             Ok(ExecutionStatus::ExecutedHardwareFallback)
         }
 

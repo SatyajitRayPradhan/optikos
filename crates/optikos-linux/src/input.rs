@@ -1,5 +1,5 @@
-//! Tier 2 hardware input synthesis for Linux (X11 `XTEST` via `x11rb` and
-//! Wayland portal diagnostic gating, SPEC §6.2.B, §6.3, §10.2.B).
+//! Tier 2 hardware input synthesis for Linux (X11 `XTEST` via `x11rb`, EWMH window
+//! management, and Wayland portal diagnostic gating, SPEC §6.2.B, §6.3, §10.2.B).
 
 use optikos_core::action::{KeyCode, ModifierMask, MouseButton, ScrollAmount, ScrollDirection};
 use optikos_core::error::{OptikosError, OptikosResult};
@@ -217,6 +217,83 @@ pub fn type_unicode_text(
     }
 }
 
+/// Activates (raises and focuses) an X11 window via `_NET_ACTIVE_WINDOW`.
+pub fn window_activate(session: SessionKind, window_id: u64) -> OptikosResult<()> {
+    ensure_x11_session(session, "ActivateWindow")?;
+    #[cfg(target_os = "linux")]
+    {
+        let win = x11_window_from_u64(window_id)?;
+        return x11_ewmh_send_client_message(win, "_NET_ACTIVE_WINDOW", [2, 0, 0, 0, 0]);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = window_id;
+        Err(unsupported_non_linux("ActivateWindow"))
+    }
+}
+
+/// Minimizes (iconifies) an X11 window via `WM_CHANGE_STATE` (`IconicState = 3`).
+pub fn window_minimize(session: SessionKind, window_id: u64) -> OptikosResult<()> {
+    ensure_x11_session(session, "MinimizeWindow")?;
+    #[cfg(target_os = "linux")]
+    {
+        let win = x11_window_from_u64(window_id)?;
+        return x11_ewmh_send_client_message(win, "WM_CHANGE_STATE", [3, 0, 0, 0, 0]);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = window_id;
+        Err(unsupported_non_linux("MinimizeWindow"))
+    }
+}
+
+/// Maximizes an X11 window via `_NET_WM_STATE` (`_NET_WM_STATE_ADD = 1`).
+pub fn window_maximize(session: SessionKind, window_id: u64) -> OptikosResult<()> {
+    ensure_x11_session(session, "MaximizeWindow")?;
+    #[cfg(target_os = "linux")]
+    {
+        let win = x11_window_from_u64(window_id)?;
+        return x11_ewmh_set_wm_state(win, 1);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = window_id;
+        Err(unsupported_non_linux("MaximizeWindow"))
+    }
+}
+
+/// Restores an X11 window from maximized state via `_NET_WM_STATE` (`_NET_WM_STATE_REMOVE = 0`)
+/// and activates it.
+pub fn window_restore(session: SessionKind, window_id: u64) -> OptikosResult<()> {
+    ensure_x11_session(session, "RestoreWindow")?;
+    #[cfg(target_os = "linux")]
+    {
+        let win = x11_window_from_u64(window_id)?;
+        x11_ewmh_set_wm_state(win, 0)?;
+        return x11_ewmh_send_client_message(win, "_NET_ACTIVE_WINDOW", [2, 0, 0, 0, 0]);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = window_id;
+        Err(unsupported_non_linux("RestoreWindow"))
+    }
+}
+
+/// Requests closing an X11 window via `_NET_CLOSE_WINDOW`.
+pub fn window_close(session: SessionKind, window_id: u64) -> OptikosResult<()> {
+    ensure_x11_session(session, "CloseWindow")?;
+    #[cfg(target_os = "linux")]
+    {
+        let win = x11_window_from_u64(window_id)?;
+        return x11_ewmh_send_client_message(win, "_NET_CLOSE_WINDOW", [0, 2, 0, 0, 0]);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = window_id;
+        Err(unsupported_non_linux("CloseWindow"))
+    }
+}
+
 fn ensure_x11_session(session: SessionKind, operation: &str) -> OptikosResult<()> {
     match session {
         SessionKind::X11 => Ok(()),
@@ -240,6 +317,81 @@ fn unsupported_non_linux(operation: &str) -> OptikosError {
         operation: operation.into(),
         reason: "optikos-linux hardware input is only available on Linux".into(),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn x11_window_from_u64(window_id: u64) -> OptikosResult<u32> {
+    u32::try_from(window_id).map_err(|_| {
+        OptikosError::InvalidArgument(format!("invalid X11 window handle: {window_id}"))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn x11_ewmh_send_client_message(
+    window: u32,
+    atom_name: &str,
+    data: [u32; 5],
+) -> OptikosResult<()> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{
+        ClientMessageData, ClientMessageEvent, ConnectionExt as XprotoExt, EventMask,
+        CLIENT_MESSAGE_EVENT,
+    };
+
+    let (conn, screen_num) = x11rb::connect(None)
+        .map_err(|e| OptikosError::Driver(format!("X11 connect failed: {e}")))?;
+    let root = conn
+        .setup()
+        .roots
+        .get(screen_num)
+        .ok_or_else(|| OptikosError::Driver("missing X11 root screen".into()))?
+        .root;
+    let atom = conn
+        .intern_atom(false, atom_name.as_bytes())
+        .map_err(|e| OptikosError::Driver(format!("intern_atom({atom_name}) failed: {e}")))?
+        .reply()
+        .map_err(|e| OptikosError::Driver(format!("intern_atom({atom_name}) reply failed: {e}")))?
+        .atom;
+
+    let event = ClientMessageEvent {
+        response_type: CLIENT_MESSAGE_EVENT,
+        format: 32,
+        sequence: 0,
+        window,
+        type_: atom,
+        data: ClientMessageData::from(data),
+    };
+    conn.send_event(
+        false,
+        root,
+        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+        event,
+    )
+        .map_err(|e| OptikosError::Driver(format!("send_event({atom_name}) failed: {e}")))?;
+    conn.flush()
+        .map_err(|e| OptikosError::Driver(format!("X11 flush failed: {e}")))
+}
+
+#[cfg(target_os = "linux")]
+fn x11_ewmh_set_wm_state(window: u32, action: u32) -> OptikosResult<()> {
+    use x11rb::protocol::xproto::ConnectionExt as XprotoExt;
+
+    let (conn, _) = x11rb::connect(None)
+        .map_err(|e| OptikosError::Driver(format!("X11 connect failed: {e}")))?;
+    let max_vert = conn
+        .intern_atom(false, b"_NET_WM_STATE_MAXIMIZED_VERT")
+        .map_err(|e| OptikosError::Driver(format!("intern_atom(MAX_VERT) failed: {e}")))?
+        .reply()
+        .map_err(|e| OptikosError::Driver(format!("intern_atom(MAX_VERT) reply failed: {e}")))?
+        .atom;
+    let max_horz = conn
+        .intern_atom(false, b"_NET_WM_STATE_MAXIMIZED_HORZ")
+        .map_err(|e| OptikosError::Driver(format!("intern_atom(MAX_HORZ) failed: {e}")))?
+        .reply()
+        .map_err(|e| OptikosError::Driver(format!("intern_atom(MAX_HORZ) reply failed: {e}")))?
+        .atom;
+
+    x11_ewmh_send_client_message(window, "_NET_WM_STATE", [action, max_vert, max_horz, 2, 0])
 }
 
 #[cfg(target_os = "linux")]
