@@ -22,6 +22,8 @@ pub enum Command {
         scope: CaptureScope,
         snap_opts: SnapshotOptions,
         fmt_opts: FormatOptions,
+        binary: bool,
+        delta: bool,
         out_path: Option<String>,
     },
     Query {
@@ -57,10 +59,13 @@ COMMANDS:
     mcp         Run the Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio
 
 COMMON OPTIONS:
-    --scope <active|desktop|pid:<N>|hwnd:<HEX>|title:<TEXT>>
-    --format <dsl|json|json-pretty>
+    --scope <active|desktop|pid:<N>|hwnd:<HEX>|title:<TEXT>|ref:<N>|hash:<HEX>>
+    --format <dsl|json|json-pretty|binary>
+    --binary                Emit versioned OPTK binary wire frame (MessagePack + CRC32)
+    --delta                 Emit incremental delta when a prior snapshot is available
     --max-depth <N>         Maximum tree traversal depth (default: 32)
     --max-nodes <N>         Maximum emitted nodes (default: 2500)
+    --timeout-ms <N>        Wall-clock capture budget in milliseconds (default: 1500)
     --max-tokens <N>        Approximate output token ceiling (~4 chars/token)
     --interactive-only      Prune static read-only labels and headings
     --include-offscreen     Include elements clipped outside scroll viewports
@@ -79,16 +84,21 @@ ACT VERBS:
     optikos act right-click <target>
     optikos act set-text <target> <text> [--append] [--mode <auto|semantic|keys|paste>]
     optikos act clear-text <target>
-    optikos act toggle <target> [--state <on|off>]
+    optikos act toggle <target> [--state <on|off|indeterminate>]
     optikos act select <target>
     optikos act expand <target>
     optikos act collapse <target>
+    optikos act scroll-into-view <target>
     optikos act focus <target>
     optikos act scroll <up|down|left|right> [--target <target>] [--amount <page|line|px:N>]
     optikos act set-range <target> <value>
     optikos act key <key_or_chord> [--target <target>]
     optikos act click-at <x> <y> [--button <left|right|middle>] [--count <1|2>]
+    optikos act drag <source_target> <dest_target>
     optikos act activate-window <window_id_hex_or_dec>
+    optikos act minimize-window <window_id_hex_or_dec>
+    optikos act maximize-window <window_id_hex_or_dec>
+    optikos act restore-window <window_id_hex_or_dec>
     optikos act close-window <window_id_hex_or_dec>
 ";
 
@@ -136,6 +146,8 @@ fn parse_snapshot(args: &[String]) -> OptikosResult<Command> {
     let mut scope = CaptureScope::ActiveWindow;
     let mut snap_opts = SnapshotOptions::default();
     let mut fmt_opts = FormatOptions::default();
+    let mut binary = false;
+    let mut delta = false;
     let mut out_path = None;
 
     let mut i = 0;
@@ -150,9 +162,21 @@ fn parse_snapshot(args: &[String]) -> OptikosResult<Command> {
             "--format" => {
                 i += 1;
                 let val = require_value(args, i, "--format")?;
-                fmt_opts.format = parse_format(val)?;
+                if val.trim().eq_ignore_ascii_case("binary")
+                    || val.trim().eq_ignore_ascii_case("optk")
+                {
+                    binary = true;
+                } else {
+                    binary = false;
+                    fmt_opts.format = parse_format(val)?;
+                }
             }
-            "--json" => fmt_opts.format = OutputFormat::JsonPretty,
+            "--binary" => binary = true,
+            "--delta" => delta = true,
+            "--json" => {
+                binary = false;
+                fmt_opts.format = OutputFormat::JsonPretty;
+            }
             "--max-depth" => {
                 i += 1;
                 let val = require_value(args, i, "--max-depth")?;
@@ -198,6 +222,8 @@ fn parse_snapshot(args: &[String]) -> OptikosResult<Command> {
         scope,
         snap_opts,
         fmt_opts,
+        binary,
+        delta,
         out_path,
     })
 }
@@ -640,6 +666,34 @@ fn parse_scope(raw: &str) -> OptikosResult<CaptureScope> {
         let id = parse_hex_or_dec_u64(hwnd_str)?;
         return Ok(CaptureScope::WindowHandle(id));
     }
+    if let Some(ref_str) = trimmed
+        .strip_prefix("ref:")
+        .or_else(|| trimmed.strip_prefix('@'))
+    {
+        let ref_id = parse_u32(ref_str, "--scope ref:<N>")?;
+        return Ok(CaptureScope::SubtreeRoot {
+            ref_id: Some(ref_id),
+            stable_hash: None,
+        });
+    }
+    if let Some(hash_str) = trimmed
+        .strip_prefix("hash:")
+        .or_else(|| trimmed.strip_prefix('#'))
+    {
+        let stripped = hash_str
+            .strip_prefix("0x")
+            .or_else(|| hash_str.strip_prefix("0X"))
+            .unwrap_or(hash_str);
+        let stable_hash = u64::from_str_radix(stripped, 16).map_err(|_| {
+            OptikosError::InvalidArgument(format!(
+                "invalid hex stable_hash for --scope: '{trimmed}'"
+            ))
+        })?;
+        return Ok(CaptureScope::SubtreeRoot {
+            ref_id: None,
+            stable_hash: Some(stable_hash),
+        });
+    }
     if let Some(title) = trimmed
         .strip_prefix("title:")
         .or_else(|| trimmed.strip_prefix("app:"))
@@ -655,7 +709,7 @@ fn parse_format(raw: &str) -> OptikosResult<OutputFormat> {
         "json" => Ok(OutputFormat::Json),
         "json-pretty" | "pretty" => Ok(OutputFormat::JsonPretty),
         other => Err(OptikosError::InvalidArgument(format!(
-            "unsupported format '{other}' (expected dsl|json|json-pretty)"
+            "unsupported format '{other}' (expected dsl|json|json-pretty|binary)"
         ))),
     }
 }

@@ -5,12 +5,13 @@ use std::env;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use optikos_core::action::{Action, ActionOptions};
-use optikos_core::codec::{encode_snapshot, FormatOptions, OutputFormat};
+use optikos_core::codec::{encode_binary_frame, encode_snapshot, FormatOptions, OutputFormat};
 use optikos_core::driver::PlatformDriver;
 use optikos_core::error::{OptikosError, OptikosResult};
+use optikos_core::event::EventFilter;
 use optikos_core::query::{NodeTarget, SelectorQuery};
 use optikos_core::snapshot::{CaptureScope, SnapshotOptions};
 use serde_json::{json, Value};
@@ -93,17 +94,40 @@ fn run() -> OptikosResult<()> {
             scope,
             snap_opts,
             fmt_opts,
+            binary,
+            delta,
             out_path,
         } => {
+            if delta {
+                return Err(OptikosError::InvalidArgument(
+                    "--delta requires a prior snapshot baseline (persistent daemon mode)".into(),
+                ));
+            }
             let driver = create_platform_driver()?;
             let snapshot = driver.capture_snapshot(&scope, &snap_opts)?;
-            let rendered = encode_snapshot(&snapshot, fmt_opts)?;
-            if let Some(path) = out_path {
-                fs::write(&path, rendered.as_bytes()).map_err(|e| {
-                    OptikosError::Driver(format!("failed to write snapshot to '{path}': {e}"))
-                })?;
+            if binary {
+                let frame = encode_binary_frame(&snapshot)?;
+                if let Some(path) = out_path {
+                    fs::write(&path, &frame).map_err(|e| {
+                        OptikosError::Driver(format!("failed to write snapshot to '{path}': {e}"))
+                    })?;
+                } else {
+                    let stdout = io::stdout();
+                    let mut out = stdout.lock();
+                    out.write_all(&frame)
+                        .map_err(|e| OptikosError::Driver(e.to_string()))?;
+                    out.flush()
+                        .map_err(|e| OptikosError::Driver(e.to_string()))?;
+                }
             } else {
-                print!("{rendered}");
+                let rendered = encode_snapshot(&snapshot, fmt_opts)?;
+                if let Some(path) = out_path {
+                    fs::write(&path, rendered.as_bytes()).map_err(|e| {
+                        OptikosError::Driver(format!("failed to write snapshot to '{path}': {e}"))
+                    })?;
+                } else {
+                    print!("{rendered}");
+                }
             }
             Ok(())
         }
@@ -286,6 +310,18 @@ fn run_mcp_stdio_server() -> OptikosResult<()> {
                                     "text": { "type": "string" }
                                 }
                             }
+                        },
+                        {
+                            "name": "desktop_watch",
+                            "description": "Collect real-time OS accessibility events for a bounded duration or event count.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "max_events": { "type": "integer", "default": 10 },
+                                    "timeout_ms": { "type": "integer", "default": 2000 },
+                                    "pid": { "type": "integer" }
+                                }
+                            }
                         }
                     ]
                 }
@@ -401,6 +437,44 @@ fn handle_mcp_tool_call(driver: &dyn PlatformDriver, id: &Value, params: Option<
                         serde_json::to_string_pretty(&outcome)
                             .map_err(|e| OptikosError::Codec(e.to_string()))
                     })
+            })
+        }
+        "desktop_watch" => {
+            let max_events = args
+                .and_then(|a| a.get("max_events"))
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(10)
+                .clamp(1, 512);
+            let timeout_ms = args
+                .and_then(|a| a.get("timeout_ms"))
+                .and_then(Value::as_u64)
+                .unwrap_or(2_000)
+                .clamp(50, 10_000);
+            let pid = args
+                .and_then(|a| a.get("pid"))
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok());
+
+            let filter = EventFilter {
+                pid,
+                ..EventFilter::default()
+            };
+            driver.subscribe_events(filter).and_then(|stream| {
+                let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                let mut events = Vec::new();
+                while events.len() < max_events {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let wait = (deadline - now).min(Duration::from_millis(200));
+                    if let Some(ev) = stream.recv_timeout(wait) {
+                        events.push(ev);
+                    }
+                }
+                serde_json::to_string_pretty(&events)
+                    .map_err(|e| OptikosError::Codec(e.to_string()))
             })
         }
         other => Err(OptikosError::InvalidArgument(format!(
