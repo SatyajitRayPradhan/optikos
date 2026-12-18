@@ -456,12 +456,12 @@ pub unsafe fn ax_copy_multi_attrs(elem: AXUIElementRef, attr_names: &[&str]) -> 
                     || AXValueGetValue(item, kAXValueCGRectType, (&mut dummy as *mut CGRect).cast())
             };
             if is_geom {
-                result.push(CfRef::retained(item));
+                result.push(unsafe { CfRef::retained(item) });
             } else {
                 result.push(None);
             }
         } else {
-            result.push(CfRef::retained(item));
+            result.push(unsafe { CfRef::retained(item) });
         }
     }
     result

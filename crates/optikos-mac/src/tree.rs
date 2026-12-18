@@ -17,7 +17,7 @@ use optikos_core::snapshot::{CaptureScope, CaptureStats, SnapshotOptions, UiSnap
 
 use crate::ax_map::{infer_ax_capabilities, is_sensitive_ax_field, map_ax_role};
 use crate::ax_sys::{
-    ax_copy_attr, ax_copy_multi_attrs, cf_string, cf_to_bool, cf_to_f64, cf_to_string,
+    ax_copy_attr, ax_copy_multi_attrs, cf_string, cf_to_bool, cf_to_f64, cf_to_i64, cf_to_string,
     kAXErrorSuccess, kAXValueCGPointType, kAXValueCGSizeType, kCFBooleanTrue,
     kCGNullWindowID, kCGWindowListExcludeDesktopElements, kCGWindowListOptionOnScreenOnly,
     AXUIElementCopyElementAtPosition, AXUIElementCreateApplication, AXUIElementCreateSystemWide,
