@@ -17,7 +17,7 @@ use optikos_core::snapshot::{CaptureScope, CaptureStats, SnapshotOptions, UiSnap
 
 use crate::ax_map::{infer_ax_capabilities, is_sensitive_ax_field, map_ax_role};
 use crate::ax_sys::{
-    ax_copy_attr, ax_copy_multi_attrs, cf_string, cf_to_bool, cf_to_f64, cf_to_i64, cf_to_string,
+    ax_copy_attr, ax_copy_multi_attrs, cf_string, cf_to_bool, cf_to_f64, cf_to_string,
     kAXErrorSuccess, kAXValueCGPointType, kAXValueCGSizeType, kCFBooleanTrue,
     kCGNullWindowID, kCGWindowListExcludeDesktopElements, kCGWindowListOptionOnScreenOnly,
     AXUIElementCopyElementAtPosition, AXUIElementCreateApplication, AXUIElementCreateSystemWide,
@@ -186,6 +186,40 @@ pub fn frontmost_app_pid() -> Option<i32> {
     }
 }
 
+/// Returns `true` if `owner_name` matches known Chromium- or Electron-based macOS apps
+/// that require `AXManualAccessibility` / `AXEnhancedUserInterface` (SPEC §10.3.A).
+#[must_use]
+pub fn is_electron_or_chromium_app(owner_name: &str) -> bool {
+    let lower = owner_name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "google chrome"
+            | "chromium"
+            | "brave browser"
+            | "microsoft edge"
+            | "arc"
+            | "vivaldi"
+            | "opera"
+            | "electron"
+            | "code"
+            | "visual studio code"
+            | "cursor"
+            | "windsurf"
+            | "slack"
+            | "discord"
+            | "notion"
+            | "obsidian"
+            | "spotify"
+            | "figma"
+            | "postman"
+            | "linear"
+            | "teams"
+            | "microsoft teams"
+    ) || lower.contains("electron")
+        || lower.contains("chromium")
+        || lower.contains("chrome")
+}
+
 /// Enables Chromium/Electron accessibility bridge on macOS (`AXManualAccessibility = true`, SPEC §10.3.A).
 pub unsafe fn activate_electron_ax(app_elem: AXUIElementRef) {
     if let Some(attr) = cf_string("AXManualAccessibility") {
@@ -292,7 +326,9 @@ pub fn capture_mac_snapshot(
         };
         unsafe {
             AXUIElementSetMessagingTimeout(app_ref.as_ptr(), timeout_secs);
-            activate_electron_ax(app_ref.as_ptr());
+            if is_electron_or_chromium_app(&win_meta.owner_name) {
+                activate_electron_ax(app_ref.as_ptr());
+            }
         }
 
         let mut visited_ptrs: HashSet<usize> = HashSet::new();

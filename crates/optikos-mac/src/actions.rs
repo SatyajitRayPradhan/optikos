@@ -1,7 +1,9 @@
 #![cfg(target_os = "macos")]
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,11 +23,69 @@ use crate::ax_sys::{
     kCGEventRightMouseDown, kCGEventRightMouseUp, kCGHIDEventTap, kCGMouseButtonLeft,
     kCGMouseButtonRight, kCGScrollEventUnitPixel, AXUIElementCreateApplication,
     AXUIElementPerformAction, AXUIElementRef, AXUIElementSetAttributeValue,
-    AXUIElementSetMessagingTimeout, CFNumberCreate, CGEventCreateKeyboardEvent,
+    AXUIElementSetMessagingTimeout, CFNumberCreate, CFRetain, CGEventCreateKeyboardEvent,
     CGEventCreateMouseEvent, CGEventCreateScrollWheelEvent, CGEventKeyboardSetUnicodeString,
     CGEventPost, CGEventSetFlags, CGKeyCode, CGPoint, CfRef, UniChar,
 };
-use crate::tree::{activate_electron_ax, enumerate_windows, frontmost_app_pid};
+use crate::tree::{
+    activate_electron_ax, enumerate_windows, frontmost_app_pid, is_electron_or_chromium_app,
+};
+
+/// Thread-safe cache of retained `AXUIElementRef` handles keyed by `UiNode::stable_hash`
+/// so repeated semantic actions reuse live references instead of re-hit-testing.
+#[derive(Default)]
+pub struct MacHandleCache {
+    handles: HashMap<u64, CfRef>,
+}
+
+// `AXUIElementRef` is CoreFoundation-retained and macOS AX calls are thread-safe IPC.
+unsafe impl Send for MacHandleCache {}
+
+impl MacHandleCache {
+    #[must_use]
+    pub fn get(&self, stable_hash: u64) -> Option<CfRef> {
+        let existing = self.handles.get(&stable_hash)?;
+        let retained = unsafe { CFRetain(existing.as_ptr()) };
+        CfRef::new(retained)
+    }
+
+    pub fn insert(&mut self, stable_hash: u64, elem: AXUIElementRef) {
+        if elem.is_null() {
+            return;
+        }
+        let retained = unsafe { CFRetain(elem) };
+        if let Some(cf) = CfRef::new(retained) {
+            self.handles.insert(stable_hash, cf);
+        }
+    }
+
+    pub fn remove(&mut self, stable_hash: u64) {
+        self.handles.remove(&stable_hash);
+    }
+
+    pub fn clear(&mut self) {
+        self.handles.clear();
+    }
+}
+
+fn global_handle_cache() -> &'static Mutex<MacHandleCache> {
+    static CACHE: OnceLock<Mutex<MacHandleCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(MacHandleCache::default()))
+}
+
+/// Inserts a retained `AXUIElementRef` into the global `MacHandleCache`.
+pub fn cache_mac_handle(stable_hash: u64, elem: AXUIElementRef) {
+    if let Ok(mut cache) = global_handle_cache().lock() {
+        cache.insert(stable_hash, elem);
+    }
+}
+
+/// Clears all cached `AXUIElementRef` handles (called alongside snapshot cache invalidation).
+pub fn clear_mac_handle_cache() {
+    if let Ok(mut cache) = global_handle_cache().lock() {
+        cache.clear();
+    }
+}
 
 /// Dispatches an `Action` against the macOS Accessibility (`AXUIElement`) or Quartz (`CGEvent`) layer.
 pub fn execute_mac_action(
@@ -440,7 +500,9 @@ pub fn execute_mac_action(
                 if let Some(app) = CfRef::new(unsafe { AXUIElementCreateApplication(win.pid) }) {
                     unsafe {
                         AXUIElementSetMessagingTimeout(app.as_ptr(), 0.25);
-                        activate_electron_ax(app.as_ptr());
+                        if is_electron_or_chromium_app(&win.owner_name) {
+                            activate_electron_ax(app.as_ptr());
+                        }
                     }
                     if let Some(win_ref) = unsafe { ax_copy_attr(app.as_ptr(), "AXFocusedWindow") } {
                         match action {
@@ -595,6 +657,12 @@ fn focus_node(node: &UiNode, action_name: &str) -> OptikosResult<()> {
 }
 
 fn find_ax_element_for_node(node: &UiNode) -> Option<CfRef> {
+    if let Ok(cache) = global_handle_cache().lock() {
+        if let Some(cached) = cache.get(node.stable_hash) {
+            return Some(cached);
+        }
+    }
+
     let bounds = node.bounds?;
     let sys = CfRef::new(unsafe { crate::ax_sys::AXUIElementCreateSystemWide() })?;
     let mut hit_ptr: AXUIElementRef = ptr::null();
@@ -607,14 +675,15 @@ fn find_ax_element_for_node(node: &UiNode) -> Option<CfRef> {
         )
     };
     if err == kAXErrorSuccess && !hit_ptr.is_null() {
-        return CfRef::new(hit_ptr);
+        let cf = CfRef::new(hit_ptr)?;
+        cache_mac_handle(node.stable_hash, cf.as_ptr());
+        return Some(cf);
     }
 
     let pid = frontmost_app_pid().or_else(|| enumerate_windows().first().map(|w| w.pid))?;
     let app = CfRef::new(unsafe { AXUIElementCreateApplication(pid) })?;
     unsafe {
         AXUIElementSetMessagingTimeout(app.as_ptr(), 0.25);
-        activate_electron_ax(app.as_ptr());
     }
     Some(app)
 }

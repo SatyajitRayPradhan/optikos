@@ -228,6 +228,8 @@ impl PlatformDriver for MacDriver {
         if let Ok(mut guard) = self.last_snapshot.lock() {
             *guard = None;
         }
+        #[cfg(target_os = "macos")]
+        crate::actions::clear_mac_handle_cache();
     }
 
     fn resolve_target(&self, target: &NodeTarget) -> OptikosResult<Option<UiNode>> {
