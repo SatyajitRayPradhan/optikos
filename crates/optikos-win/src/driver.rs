@@ -12,7 +12,7 @@ use optikos_core::capabilities::Capabilities;
 use optikos_core::driver::{PermissionReport, PlatformDriver};
 use optikos_core::error::{OptikosError, OptikosResult};
 use optikos_core::event::{EventFilter, EventStream, DEFAULT_EVENT_CHANNEL_CAPACITY};
-use optikos_core::geometry::{DisplayInfo, Point};
+use optikos_core::geometry::Point;
 use optikos_core::hash::assign_tree_hashes;
 use optikos_core::node::{ToggleState, UiNode, WindowContext};
 use optikos_core::prune::prune_and_number_roots;
@@ -23,11 +23,7 @@ use optikos_core::security::{
     ConfirmationDecision, ConfirmationHook, ExecutionGuard, ExecutionGuardPolicy,
 };
 use optikos_core::snapshot::{CaptureScope, CaptureStats, SnapshotOptions, UiSnapshot};
-use windows::core::BOOL;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
-use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
-};
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
@@ -38,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetWindowThreadProcessId, IsWindow, WindowFromPoint, GA_ROOT,
 };
 
-use crate::dpi::{ensure_per_monitor_v2_dpi, rect_to_bounding_box, scale_factor_for_monitor};
+use crate::dpi::{ensure_per_monitor_v2_dpi, enumerate_displays};
 use crate::events::{
     now_epoch_ms, register_uia_event_handlers, MutationClock, SubscriberHub, UiaEventRegistration,
 };
@@ -1065,45 +1061,4 @@ fn bind_final_refs_and_handles(
     for child in &mut node.children {
         bind_final_refs_and_handles(child, next_ref, temp_map, bindings);
     }
-}
-
-fn enumerate_displays() -> Vec<DisplayInfo> {
-    let mut displays: Vec<DisplayInfo> = Vec::new();
-
-    unsafe extern "system" fn mon_proc(
-        hmon: HMONITOR,
-        _hdc: HDC,
-        _rect: *mut RECT,
-        lparam: LPARAM,
-    ) -> BOOL {
-        let list = unsafe { &mut *(lparam.0 as *mut Vec<DisplayInfo>) };
-        let mut info = MONITORINFOEXW::default();
-        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-
-        if unsafe { GetMonitorInfoW(hmon, std::ptr::addr_of_mut!(info).cast()) }.as_bool() {
-            let scale = scale_factor_for_monitor(hmon);
-            let bounds = rect_to_bounding_box(info.monitorInfo.rcMonitor, scale);
-            let is_primary = (info.monitorInfo.dwFlags & 1) != 0;
-            let name_len = info
-                .szDevice
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(info.szDevice.len());
-            let id = String::from_utf16_lossy(&info.szDevice[..name_len]);
-
-            list.push(DisplayInfo {
-                id,
-                bounds,
-                scale_factor: scale,
-                is_primary,
-            });
-        }
-        BOOL(1)
-    }
-
-    let ptr = std::ptr::addr_of_mut!(displays) as isize;
-    unsafe {
-        let _ = EnumDisplayMonitors(None, None, Some(mon_proc), LPARAM(ptr));
-    }
-    displays
 }

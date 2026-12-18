@@ -11,6 +11,7 @@ use optikos_core::snapshot::{CaptureStats, SnapshotOptions};
 use windows::core::BSTR;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::Com::SAFEARRAY;
+use windows::Win32::System::Ole::SafeArrayDestroy;
 use windows::Win32::UI::Accessibility::{
     IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
     IUIAutomationLegacyIAccessiblePattern, IUIAutomationTextPattern, TreeScope,
@@ -414,16 +415,22 @@ fn read_runtime_id(elem: &IUIAutomationElement) -> Option<Vec<i32>> {
     if sa_ptr.is_null() {
         return None;
     }
-    unsafe {
+    let result = unsafe {
         let sa = &*sa_ptr;
         if sa.cDims == 0 || sa.pvData.is_null() {
-            return None;
+            None
+        } else {
+            let len = usize::try_from(sa.rgsabound[0].cElements).unwrap_or(0);
+            if len == 0 || len > 64 {
+                Some(Vec::new())
+            } else {
+                let slice = std::slice::from_raw_parts(sa.pvData.cast::<i32>(), len);
+                Some(slice.to_vec())
+            }
         }
-        let len = usize::try_from(sa.rgsabound[0].cElements).unwrap_or(0);
-        if len == 0 || len > 64 {
-            return Some(Vec::new());
-        }
-        let slice = std::slice::from_raw_parts(sa.pvData.cast::<i32>(), len);
-        Some(slice.to_vec())
+    };
+    unsafe {
+        let _ = SafeArrayDestroy(sa_ptr);
     }
+    result
 }
