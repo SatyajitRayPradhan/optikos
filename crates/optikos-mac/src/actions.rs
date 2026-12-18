@@ -49,7 +49,11 @@ impl MacHandleCache {
         CfRef::new(retained)
     }
 
-    pub fn insert(&mut self, stable_hash: u64, elem: AXUIElementRef) {
+    /// Inserts a retained `AXUIElementRef` handle keyed by `stable_hash`.
+    ///
+    /// # Safety
+    /// `elem` must be either null or a valid CoreFoundation `AXUIElementRef`.
+    pub unsafe fn insert(&mut self, stable_hash: u64, elem: AXUIElementRef) {
         if elem.is_null() {
             return;
         }
@@ -74,9 +78,12 @@ fn global_handle_cache() -> &'static Mutex<MacHandleCache> {
 }
 
 /// Inserts a retained `AXUIElementRef` into the global `MacHandleCache`.
-pub fn cache_mac_handle(stable_hash: u64, elem: AXUIElementRef) {
+///
+/// # Safety
+/// `elem` must be either null or a valid CoreFoundation `AXUIElementRef`.
+pub unsafe fn cache_mac_handle(stable_hash: u64, elem: AXUIElementRef) {
     if let Ok(mut cache) = global_handle_cache().lock() {
-        cache.insert(stable_hash, elem);
+        unsafe { cache.insert(stable_hash, elem) };
     }
 }
 
@@ -676,7 +683,7 @@ fn find_ax_element_for_node(node: &UiNode) -> Option<CfRef> {
     };
     if err == kAXErrorSuccess && !hit_ptr.is_null() {
         let cf = CfRef::new(hit_ptr)?;
-        cache_mac_handle(node.stable_hash, cf.as_ptr());
+        unsafe { cache_mac_handle(node.stable_hash, cf.as_ptr()) };
         return Some(cf);
     }
 
