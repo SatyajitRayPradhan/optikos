@@ -217,6 +217,39 @@ pub fn type_unicode_text(
     }
 }
 
+/// Pastes `text` via the system clipboard (save -> write -> `Ctrl+V` -> restore).
+/// Callers must block this on `Capabilities::PASSWORD` fields (SPEC §6.3).
+pub fn clipboard_paste_text(
+    session: SessionKind,
+    text: &str,
+    clear_first: bool,
+) -> OptikosResult<()> {
+    ensure_x11_session(session, "ClipboardPaste")?;
+    #[cfg(target_os = "linux")]
+    {
+        let saved = read_clipboard_linux(session);
+        write_clipboard_linux(session, text)?;
+
+        if clear_first {
+            let _ = x11_send_key_combo(ModifierMask::CTRL, &KeyCode::Char('a'));
+            let _ = x11_send_key_combo(ModifierMask::empty(), &KeyCode::Backspace);
+        }
+
+        let paste_res = x11_send_key_combo(ModifierMask::CTRL, &KeyCode::Char('v'));
+        std::thread::sleep(std::time::Duration::from_millis(60));
+
+        if let Some(prev) = saved {
+            let _ = write_clipboard_linux(session, &prev);
+        }
+        return paste_res;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (text, clear_first);
+        Err(unsupported_non_linux("ClipboardPaste"))
+    }
+}
+
 /// Activates (raises and focuses) an X11 window via `_NET_ACTIVE_WINDOW`.
 pub fn window_activate(session: SessionKind, window_id: u64) -> OptikosResult<()> {
     ensure_x11_session(session, "ActivateWindow")?;
@@ -607,4 +640,66 @@ fn x11_send_key_combo(modifiers: ModifierMask, key: &KeyCode) -> OptikosResult<(
     }
     conn.flush()
         .map_err(|e| OptikosError::Driver(format!("X11 flush failed: {e}")))
+}
+
+#[cfg(target_os = "linux")]
+fn read_clipboard_linux(session: SessionKind) -> Option<String> {
+    use std::process::Command;
+
+    let candidates: &[(&str, &[&str])] = if session == SessionKind::Wayland {
+        &[("wl-paste", &["--no-newline"])]
+    } else {
+        &[
+            ("xclip", &["-selection", "clipboard", "-o"]),
+            ("xsel", &["--clipboard", "--output"]),
+        ]
+    };
+
+    for (cmd, args) in candidates {
+        if let Ok(out) = Command::new(cmd).args(*args).output() {
+            if out.status.success() {
+                return String::from_utf8(out.stdout).ok();
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn write_clipboard_linux(session: SessionKind, text: &str) -> OptikosResult<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let candidates: &[(&str, &[&str])] = if session == SessionKind::Wayland {
+        &[("wl-copy", &[])]
+    } else {
+        &[
+            ("xclip", &["-selection", "clipboard", "-i"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ]
+    };
+
+    let mut last_err = String::new();
+    for (cmd, args) in candidates {
+        match Command::new(cmd).args(*args).stdin(Stdio::piped()).spawn() {
+            Ok(mut child) => {
+                if let Some(mut stdin) = child.stdin.take() {
+                    if let Err(e) = stdin.write_all(text.as_bytes()) {
+                        last_err = format!("{cmd} stdin write failed: {e}");
+                        continue;
+                    }
+                }
+                match child.wait() {
+                    Ok(status) if status.success() => return Ok(()),
+                    Ok(status) => last_err = format!("{cmd} exited with status {status}"),
+                    Err(e) => last_err = format!("failed waiting for {cmd}: {e}"),
+                }
+            }
+            Err(e) => last_err = format!("{cmd} unavailable: {e}"),
+        }
+    }
+
+    Err(OptikosError::Driver(format!(
+        "no usable clipboard helper found ({last_err}); install xclip, xsel, or wl-clipboard"
+    )))
 }

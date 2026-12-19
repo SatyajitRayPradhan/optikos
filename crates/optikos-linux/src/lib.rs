@@ -5,6 +5,7 @@ pub mod dbus_atspi;
 pub mod display;
 pub mod events;
 pub mod input;
+pub mod portal;
 pub mod role_map;
 
 use std::collections::{HashMap, HashSet};
@@ -39,10 +40,11 @@ use dbus_atspi::{
 use display::{query_displays, SessionKind};
 use events::subscribe_atspi_events;
 use input::{
-    drag_and_drop, is_hardware_input_available, key_combo, key_transition, mouse_click_at,
-    mouse_move, scroll_wheel, type_unicode_text, window_activate, window_close, window_maximize,
-    window_minimize, window_restore,
+    clipboard_paste_text, drag_and_drop, is_hardware_input_available, key_combo, key_transition,
+    mouse_click_at, mouse_move, scroll_wheel, type_unicode_text, window_activate, window_close,
+    window_maximize, window_minimize, window_restore,
 };
+use portal::probe_wayland_portals;
 
 struct LinuxDriverState {
     next_snapshot_id: u64,
@@ -150,7 +152,8 @@ impl LinuxDriver {
                 condition,
                 timeout_ms,
             } => {
-                let deadline = Instant::now() + Duration::from_millis((*timeout_ms).clamp(50, 10_000));
+                let deadline =
+                    Instant::now() + Duration::from_millis((*timeout_ms).clamp(50, 10_000));
                 let opts = SnapshotOptions::default();
                 while Instant::now() < deadline {
                     if let Ok(snap) = self.capture_snapshot(&CaptureScope::ActiveWindow, &opts) {
@@ -191,7 +194,7 @@ impl PlatformDriver for LinuxDriver {
             }
         };
 
-        let input_injection_available = is_hardware_input_available(session);
+        let mut input_injection_available = is_hardware_input_available(session);
         match session {
             SessionKind::X11 => {
                 if input_injection_available {
@@ -201,9 +204,22 @@ impl PlatformDriver for LinuxDriver {
                 }
             }
             SessionKind::Wayland => {
-                diagnostics.push(
-                    "Wayland session detected: semantic AT-SPI2 actuation active; global XTest coordinate injection restricted by compositor".into(),
-                );
+                let portal = probe_wayland_portals();
+                if portal.remote_desktop_available || portal.input_capture_available {
+                    input_injection_available = portal.remote_desktop_available;
+                    diagnostics.push(format!(
+                        "Wayland XDG portal detected (RemoteDesktop={}, v{}; InputCapture={}, v{})",
+                        portal.remote_desktop_available,
+                        portal.remote_desktop_version,
+                        portal.input_capture_available,
+                        portal.input_capture_version,
+                    ));
+                } else {
+                    diagnostics.push(
+                        "Wayland session detected: semantic AT-SPI2 actuation active; global XTest coordinate injection restricted by compositor".into(),
+                    );
+                }
+                diagnostics.extend(portal.diagnostics);
             }
             SessionKind::Headless => {
                 diagnostics.push("No DISPLAY or WAYLAND_DISPLAY environment variable set".into());
@@ -351,7 +367,8 @@ impl PlatformDriver for LinuxDriver {
         if matches!(resolved, Err(OptikosError::ElementNotFound { .. }))
             && matches!(target, NodeTarget::Query(_))
         {
-            let _ = self.capture_snapshot(&CaptureScope::ActiveWindow, &SnapshotOptions::default())?;
+            let _ =
+                self.capture_snapshot(&CaptureScope::ActiveWindow, &SnapshotOptions::default())?;
             let guard = self.lock_state();
             resolved = guard.registry.resolve_target(
                 target,
@@ -708,6 +725,12 @@ fn dispatch_targeted_action(
             } else if let Some(b) = &resolved.bounds {
                 let _ = mouse_click_at(session, b.center(), MouseButton::Left, 1, false);
             }
+
+            if *entry_mode == TextEntryMode::ClipboardPaste {
+                clipboard_paste_text(session, payload, *clear_first)?;
+                return Ok(ExecutionStatus::ExecutedHardwareFallback);
+            }
+
             type_unicode_text(session, payload, *clear_first, options.key_delay_ms)?;
             Ok(ExecutionStatus::ExecutedHardwareFallback)
         }
