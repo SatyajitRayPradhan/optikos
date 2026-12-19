@@ -100,7 +100,7 @@ pub fn clear_mac_handle_cache() {
 pub fn execute_mac_action(
     action: &Action,
     force_hardware: bool,
-    resolve_node: impl Fn(&NodeTarget) -> OptikosResult<UiNode>,
+    mut resolve_node: impl FnMut(&NodeTarget) -> OptikosResult<UiNode>,
 ) -> OptikosResult<ActionOutcome> {
     let start = Instant::now();
 
