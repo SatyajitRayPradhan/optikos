@@ -13,6 +13,26 @@
 #include <stdlib.h>
 
 /**
+ * Current C-ABI version returned by `optikos_abi_version()` (SPEC §9.2.A).
+ */
+#define OPTIKOS_ABI_VERSION 1
+
+/**
+ * Capability flags returned by `optikos_capabilities_flags()` (SPEC §9.2.A).
+ */
+#define OPTIKOS_CAP_PERCEPTION (1 << 0)
+
+#define OPTIKOS_CAP_ACTUATION (1 << 1)
+
+#define OPTIKOS_CAP_HIT_TEST (1 << 2)
+
+#define OPTIKOS_CAP_EVENTS (1 << 3)
+
+#define OPTIKOS_CAP_CONFIG_JSON (1 << 4)
+
+#define OPTIKOS_CAP_BINARY_OPTK (1 << 5)
+
+/**
  * Numeric status code returned by all `optikos-ffi` C-ABI functions (SPEC §9.2.B).
  *
  * Mirrors `OptikosError::status_code()` so C/Python/JVM callers share identical exit/error codes.
@@ -70,6 +90,23 @@ typedef struct OptikosEngine {
     void *inner;
 } OptikosEngine;
 
+/**
+ * C-ABI callback invoked on a background thread when an `UiEvent` is emitted.
+ *
+ * `event_json` is only valid for the duration of the callback invocation; callers
+ * that need to retain the payload must copy it.
+ */
+typedef void (*OptikosEventCallback)(void *ctx, struct OptikosSlice event_json);
+
+/**
+ * Opaque event subscription handle exposed to C-ABI hosts (`OptikosEventSubscription*`).
+ *
+ * Must be released by calling `optikos_unsubscribe_events`.
+ */
+typedef struct OptikosEventSubscription {
+    void *inner;
+} OptikosEventSubscription;
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -78,6 +115,16 @@ extern "C" {
  * Returns the static null-terminated `optikos-core` version string (`"0.1.0\0"`).
  */
 const char *optikos_version(void);
+
+/**
+ * Returns the numeric C-ABI version (`OPTIKOS_ABI_VERSION`, SPEC §9.2.A).
+ */
+uint32_t optikos_abi_version(void);
+
+/**
+ * Returns the bitmask of supported C-ABI capabilities (`OPTIKOS_CAP_*`, SPEC §9.2.A).
+ */
+uint64_t optikos_capabilities_flags(void);
 
 /**
  * Returns the thread-local diagnostic message from the most recent failed FFI call.
@@ -91,8 +138,11 @@ void optikos_buffer_free(struct OptikosBuffer *buf);
 
 /**
  * Creates a new native `OptikosEngine` session handle (SPEC §9.2.A).
+ *
+ * `config_json` may be empty (`len == 0`) to use defaults; when non-empty it must be valid JSON.
  */
-OptikosStatus optikos_engine_new(struct OptikosEngine **out_engine);
+OptikosStatus optikos_engine_new(struct OptikosSlice config_json,
+                                 struct OptikosEngine **out_engine);
 
 /**
  * Destroys an `OptikosEngine` session handle and releases all OS driver handles (SPEC §9.2.A).
@@ -135,6 +185,32 @@ OptikosStatus optikos_query_nodes(const struct OptikosEngine *engine,
                                   struct OptikosSlice scope_json,
                                   struct OptikosSlice selector,
                                   struct OptikosBuffer *out_buf);
+
+/**
+ * Resolves the topmost accessible element at physical screen coordinate `(x, y)` and writes
+ * the serialized `UiNode` JSON into `out_buf` (or an empty buffer if no element is hit).
+ */
+OptikosStatus optikos_hit_test(const struct OptikosEngine *engine,
+                               int32_t x,
+                               int32_t y,
+                               struct OptikosBuffer *out_buf);
+
+/**
+ * Subscribes to OS accessibility events matching `filter_json` and invokes `callback` on a
+ * background thread with each JSON-encoded `UiEvent`.
+ *
+ * The returned `OptikosEventSubscription*` must be released with `optikos_unsubscribe_events`.
+ */
+OptikosStatus optikos_subscribe_events(const struct OptikosEngine *engine,
+                                       struct OptikosSlice filter_json,
+                                       OptikosEventCallback callback,
+                                       void *ctx,
+                                       struct OptikosEventSubscription **out_sub);
+
+/**
+ * Stops an active `OptikosEventSubscription`, joins its forwarding thread, and frees it.
+ */
+void optikos_unsubscribe_events(struct OptikosEventSubscription *sub);
 
 /**
  * Executes a JSON-encoded `Action` with optional `ActionOptions` JSON and writes the

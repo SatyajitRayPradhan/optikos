@@ -1,5 +1,16 @@
 use std::ffi::c_void;
 
+/// Current C-ABI version returned by `optikos_abi_version()` (SPEC §9.2.A).
+pub const OPTIKOS_ABI_VERSION: u32 = 1;
+
+/// Capability flags returned by `optikos_capabilities_flags()` (SPEC §9.2.A).
+pub const OPTIKOS_CAP_PERCEPTION: u64 = 1 << 0;
+pub const OPTIKOS_CAP_ACTUATION: u64 = 1 << 1;
+pub const OPTIKOS_CAP_HIT_TEST: u64 = 1 << 2;
+pub const OPTIKOS_CAP_EVENTS: u64 = 1 << 3;
+pub const OPTIKOS_CAP_CONFIG_JSON: u64 = 1 << 4;
+pub const OPTIKOS_CAP_BINARY_OPTK: u64 = 1 << 5;
+
 /// Numeric status code returned by all `optikos-ffi` C-ABI functions (SPEC §9.2.B).
 ///
 /// Mirrors `OptikosError::status_code()` so C/Python/JVM callers share identical exit/error codes.
@@ -99,8 +110,23 @@ impl OptikosBuffer {
     }
 }
 
+/// C-ABI callback invoked on a background thread when an `UiEvent` is emitted.
+///
+/// `event_json` is only valid for the duration of the callback invocation; callers
+/// that need to retain the payload must copy it.
+pub type OptikosEventCallback =
+Option<extern "C" fn(ctx: *mut c_void, event_json: OptikosSlice)>;
+
 /// Opaque engine session handle exposed to C-ABI hosts (`OptikosEngine*`, SPEC §9.2.A).
 #[repr(C)]
 pub struct OptikosEngine {
+    pub(crate) inner: *mut c_void,
+}
+
+/// Opaque event subscription handle exposed to C-ABI hosts (`OptikosEventSubscription*`).
+///
+/// Must be released by calling `optikos_unsubscribe_events`.
+#[repr(C)]
+pub struct OptikosEventSubscription {
     pub(crate) inner: *mut c_void,
 }
