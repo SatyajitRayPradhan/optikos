@@ -11,15 +11,26 @@ pub type CFArrayRef = *const c_void;
 pub type CFDictionaryRef = *const c_void;
 pub type CFNumberRef = *const c_void;
 pub type CFBooleanRef = *const c_void;
+pub type CFRunLoopRef = *const c_void;
+pub type CFRunLoopSourceRef = *const c_void;
 pub type CFIndex = isize;
 pub type CFTypeID = usize;
 pub type CFStringEncoding = u32;
+pub type CFTimeInterval = c_double;
+pub type CFRunLoopRunResult = i32;
 
 pub type AXUIElementRef = *const c_void;
 pub type AXValueRef = *const c_void;
 pub type AXObserverRef = *const c_void;
 pub type AXError = i32;
 pub type AXValueType = u32;
+
+pub type AXObserverCallback = extern "C" fn(
+    observer: AXObserverRef,
+    element: AXUIElementRef,
+    notification: CFStringRef,
+    refcon: *mut c_void,
+);
 
 pub type CGDirectDisplayID = u32;
 pub type CGError = i32;
@@ -35,6 +46,11 @@ pub type CGKeyCode = u16;
 pub type UniChar = u16;
 
 pub const kCFStringEncodingUTF8: CFStringEncoding = 0x0800_0100;
+
+pub const kCFRunLoopRunFinished: CFRunLoopRunResult = 1;
+pub const kCFRunLoopRunStopped: CFRunLoopRunResult = 2;
+pub const kCFRunLoopRunTimedOut: CFRunLoopRunResult = 3;
+pub const kCFRunLoopRunHandledSource: CFRunLoopRunResult = 4;
 
 pub const kAXErrorSuccess: AXError = 0;
 pub const kAXErrorFailure: AXError = -25200;
@@ -103,6 +119,7 @@ unsafe extern "C" {
     pub static kCFBooleanTrue: CFBooleanRef;
     pub static kCFBooleanFalse: CFBooleanRef;
     pub static kCFTypeArrayCallBacks: c_void;
+    pub static kCFRunLoopDefaultMode: CFStringRef;
 
     pub fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     pub fn CFRelease(cf: CFTypeRef);
@@ -120,8 +137,10 @@ unsafe extern "C" {
         encoding: CFStringEncoding,
         is_external_representation: bool,
     ) -> CFStringRef;
-    pub fn CFStringGetCStringPtr(the_string: CFStringRef, encoding: CFStringEncoding)
-                                 -> *const c_char;
+    pub fn CFStringGetCStringPtr(
+        the_string: CFStringRef,
+        encoding: CFStringEncoding,
+    ) -> *const c_char;
     pub fn CFStringGetLength(the_string: CFStringRef) -> CFIndex;
     pub fn CFStringGetMaximumSizeForEncoding(
         length: CFIndex,
@@ -157,6 +176,24 @@ unsafe extern "C" {
     pub fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: CFIndex) -> *const c_void;
 
     pub fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
+
+    pub fn CFRunLoopGetCurrent() -> CFRunLoopRef;
+    pub fn CFRunLoopAddSource(
+        rl: CFRunLoopRef,
+        source: CFRunLoopSourceRef,
+        mode: CFStringRef,
+    );
+    pub fn CFRunLoopRemoveSource(
+        rl: CFRunLoopRef,
+        source: CFRunLoopSourceRef,
+        mode: CFStringRef,
+    );
+    pub fn CFRunLoopRunInMode(
+        mode: CFStringRef,
+        seconds: CFTimeInterval,
+        return_after_source_handled: bool,
+    ) -> CFRunLoopRunResult;
+    pub fn CFRunLoopStop(rl: CFRunLoopRef);
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -196,6 +233,24 @@ unsafe extern "C" {
         y: c_float,
         element: *mut AXUIElementRef,
     ) -> AXError;
+
+    pub fn AXObserverCreate(
+        application: c_int,
+        callback: AXObserverCallback,
+        out_observer: *mut AXObserverRef,
+    ) -> AXError;
+    pub fn AXObserverAddNotification(
+        observer: AXObserverRef,
+        element: AXUIElementRef,
+        notification: CFStringRef,
+        refcon: *mut c_void,
+    ) -> AXError;
+    pub fn AXObserverRemoveNotification(
+        observer: AXObserverRef,
+        element: AXUIElementRef,
+        notification: CFStringRef,
+    ) -> AXError;
+    pub fn AXObserverGetRunLoopSource(observer: AXObserverRef) -> CFRunLoopSourceRef;
 
     pub fn AXValueGetValue(
         value: AXValueRef,
@@ -444,16 +499,19 @@ pub unsafe fn ax_copy_multi_attrs(elem: AXUIElementRef, attr_names: &[&str]) -> 
             result.push(None);
             continue;
         }
-        // `AXUIElementCopyMultipleAttributeValues` places sentinel `AXValue` error objects
-        // when an individual attribute is unsupported (`kAXErrorAttributeUnsupported`).
         let tid = unsafe { CFGetTypeID(item) };
         if tid == ax_val_tid {
-            // Only keep `AXValue` if it holds CGPoint / CGSize / CGRect.
             let mut dummy = CGRect::default();
             let is_geom = unsafe {
-                AXValueGetValue(item, kAXValueCGPointType, (&mut dummy.origin as *mut CGPoint).cast())
-                    || AXValueGetValue(item, kAXValueCGSizeType, (&mut dummy.size as *mut CGSize).cast())
-                    || AXValueGetValue(item, kAXValueCGRectType, (&mut dummy as *mut CGRect).cast())
+                AXValueGetValue(
+                    item,
+                    kAXValueCGPointType,
+                    (&mut dummy.origin as *mut CGPoint).cast(),
+                ) || AXValueGetValue(
+                    item,
+                    kAXValueCGSizeType,
+                    (&mut dummy.size as *mut CGSize).cast(),
+                ) || AXValueGetValue(item, kAXValueCGRectType, (&mut dummy as *mut CGRect).cast())
             };
             if is_geom {
                 result.push(unsafe { CfRef::retained(item) });

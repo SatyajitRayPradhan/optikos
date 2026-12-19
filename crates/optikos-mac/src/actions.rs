@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::io::Write;
+use std::process::{Command, Stdio};
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
 use std::thread;
@@ -646,10 +648,65 @@ fn dispatch_set_text(
         post_cg_key(0x33, true, 0)?;
         post_cg_key(0x33, false, 0)?;
     }
+
+    if matches!(mode, TextEntryMode::ClipboardPaste) {
+        clipboard_paste_text(text)?;
+        return Ok(true);
+    }
+
     if !text.is_empty() {
         post_unicode_string(text)?;
     }
     Ok(true)
+}
+
+fn read_pasteboard() -> Option<String> {
+    let out = Command::new("/usr/bin/pbpaste").output().ok()?;
+    if out.status.success() {
+        String::from_utf8(out.stdout).ok()
+    } else {
+        None
+    }
+}
+
+fn write_pasteboard(text: &str) -> OptikosResult<()> {
+    let mut child = Command::new("/usr/bin/pbcopy")
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| OptikosError::Driver(format!("failed to spawn pbcopy: {e}")))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(text.as_bytes())
+            .map_err(|e| OptikosError::Driver(format!("failed to write to pbcopy: {e}")))?;
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| OptikosError::Driver(format!("failed waiting for pbcopy: {e}")))?;
+    if !status.success() {
+        return Err(OptikosError::Driver(format!(
+            "pbcopy exited with status {status}"
+        )));
+    }
+    Ok(())
+}
+
+fn clipboard_paste_text(text: &str) -> OptikosResult<()> {
+    let saved = read_pasteboard();
+    write_pasteboard(text)?;
+
+    // Post Cmd+V (virtual key 0x09 with kCGEventFlagMaskCommand = 0x0010_0000).
+    let paste_res = post_cg_key(0x09, true, 0x0010_0000)
+        .and_then(|()| post_cg_key(0x09, false, 0x0010_0000));
+
+    // Give the target app time to read the pasteboard before restoring it.
+    thread::sleep(Duration::from_millis(60));
+    if let Some(prev) = saved {
+        let _ = write_pasteboard(&prev);
+    }
+
+    paste_res
 }
 
 fn focus_node(node: &UiNode, action_name: &str) -> OptikosResult<()> {
@@ -914,17 +971,52 @@ fn key_to_cg_vk(key: &KeyCode) -> CGKeyCode {
         KeyCode::F(12) => 0x6F,
         KeyCode::Char(c) => match c.to_ascii_lowercase() {
             'a' => 0x00,
+            's' => 0x01,
+            'd' => 0x02,
+            'f' => 0x03,
+            'h' => 0x04,
+            'g' => 0x05,
+            'z' => 0x06,
+            'x' => 0x07,
             'c' => 0x08,
             'v' => 0x09,
-            'x' => 0x07,
-            'z' => 0x06,
-            's' => 0x01,
-            'f' => 0x03,
-            'w' => 0x0D,
+            'b' => 0x0B,
             'q' => 0x0C,
-            't' => 0x11,
-            'n' => 0x2D,
+            'w' => 0x0D,
+            'e' => 0x0E,
             'r' => 0x0F,
+            'y' => 0x10,
+            't' => 0x11,
+            '1' | '!' => 0x12,
+            '2' | '@' => 0x13,
+            '3' | '#' => 0x14,
+            '4' | '$' => 0x15,
+            '6' | '^' => 0x16,
+            '5' | '%' => 0x17,
+            '=' | '+' => 0x18,
+            '9' | '(' => 0x19,
+            '7' | '&' => 0x1A,
+            '-' | '_' => 0x1B,
+            '8' | '*' => 0x1C,
+            '0' | ')' => 0x1D,
+            ']' | '}' => 0x1E,
+            'o' => 0x1F,
+            'u' => 0x20,
+            '[' | '{' => 0x21,
+            'i' => 0x22,
+            'p' => 0x23,
+            'l' => 0x25,
+            'j' => 0x26,
+            '\'' | '"' => 0x27,
+            'k' => 0x28,
+            ';' | ':' => 0x29,
+            '\\' | '|' => 0x2A,
+            ',' | '<' => 0x2B,
+            '/' | '?' => 0x2C,
+            'n' => 0x2D,
+            'm' => 0x2E,
+            '.' | '>' => 0x2F,
+            '`' | '~' => 0x32,
             _ => 0x00,
         },
         _ => 0x00,

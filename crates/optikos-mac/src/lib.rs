@@ -5,7 +5,9 @@ pub mod events;
 pub mod tree;
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+#[cfg(target_os = "macos")]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use optikos_core::action::{Action, ActionOptions, ActionOutcome};
 use optikos_core::driver::{PermissionReport, PlatformDriver};
@@ -14,45 +16,119 @@ use optikos_core::event::{EventFilter, EventStream};
 use optikos_core::geometry::Point;
 use optikos_core::node::UiNode;
 use optikos_core::query::{NodeTarget, SelectorQuery};
+use optikos_core::security::{
+    AccessControlPolicy, ConfirmationHook, ExecutionGuard, ExecutionGuardPolicy,
+};
+#[cfg(target_os = "macos")]
+use optikos_core::security::{
+    append_audit_record, is_destructive_label, ConfirmationDecision,
+};
 use optikos_core::snapshot::{CaptureScope, SnapshotOptions, UiSnapshot};
+
+struct DriverState {
+    last_snapshot: Option<UiSnapshot>,
+    #[cfg(target_os = "macos")]
+    handle_registry: crate::tree::HandleRegistry,
+    guard: ExecutionGuard,
+    access_policy: AccessControlPolicy,
+    guard_policy: ExecutionGuardPolicy,
+    confirmation_hook: Option<Arc<dyn ConfirmationHook>>,
+}
 
 /// macOS Accessibility (`AXUIElement` + `CGEvent`) platform driver (SPEC §10.3).
 pub struct MacDriver {
     next_snapshot_id: AtomicU64,
-    last_snapshot: Mutex<Option<UiSnapshot>>,
+    state: Mutex<DriverState>,
 }
 
 impl MacDriver {
     /// Initializes a new `MacDriver` instance.
     pub fn new() -> OptikosResult<Self> {
+        let guard_policy = ExecutionGuardPolicy::default();
         Ok(Self {
             next_snapshot_id: AtomicU64::new(1),
-            last_snapshot: Mutex::new(None),
+            state: Mutex::new(DriverState {
+                last_snapshot: None,
+                #[cfg(target_os = "macos")]
+                handle_registry: crate::tree::HandleRegistry::default(),
+                guard: ExecutionGuard::new(guard_policy.clone()),
+                access_policy: AccessControlPolicy::default(),
+                guard_policy,
+                confirmation_hook: None,
+            }),
         })
     }
 
-    fn resolve_node_from_cache(&self, target: &NodeTarget) -> OptikosResult<UiNode> {
+    /// Updates the active `AccessControlPolicy` (allowlist/denylist/read-only rules).
+    pub fn set_access_policy(&self, policy: AccessControlPolicy) -> OptikosResult<()> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| OptikosError::Driver("driver state mutex poisoned".into()))?;
+        guard.access_policy = policy;
+        Ok(())
+    }
+
+    /// Updates the runtime `ExecutionGuardPolicy` (rate-limit, loop-breaker, audit log).
+    pub fn set_guard_policy(&self, policy: ExecutionGuardPolicy) -> OptikosResult<()> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| OptikosError::Driver("driver state mutex poisoned".into()))?;
+        guard.guard = ExecutionGuard::new(policy.clone());
+        guard.guard_policy = policy;
+        Ok(())
+    }
+
+    /// Registers a `ConfirmationHook` callback for gating destructive actions.
+    pub fn set_confirmation_hook(
+        &self,
+        hook: Option<Arc<dyn ConfirmationHook>>,
+    ) -> OptikosResult<()> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| OptikosError::Driver("driver state mutex poisoned".into()))?;
+        guard.confirmation_hook = hook;
+        Ok(())
+    }
+
+    /// Triggers the emergency kill-switch to abort any in-flight or subsequent action.
+    pub fn trigger_abort(&self) {
+        if let Ok(guard) = self.state.lock() {
+            guard.guard.trigger_abort();
+        }
+    }
+
+    fn resolve_node_from_cache(&self, target: &NodeTarget) -> OptikosResult<(UiNode, String)> {
         match target {
             NodeTarget::RefId(ref_id) => {
                 let current_id = self.next_snapshot_id.load(Ordering::Relaxed).saturating_sub(1);
                 let guard = self
-                    .last_snapshot
+                    .state
                     .lock()
-                    .map_err(|_| OptikosError::Driver("snapshot lock poisoned".into()))?;
-                let snap = guard.as_ref().ok_or_else(|| OptikosError::ElementNotFound {
-                    target: format!("@{ref_id} (no snapshot captured yet)"),
-                })?;
-                find_node_by_ref(&snap.roots, *ref_id).ok_or(OptikosError::StaleRef {
-                    snapshot_id: snap.snapshot_id,
-                    ref_id: *ref_id,
-                    current_snapshot_id: current_id,
-                })
+                    .map_err(|_| OptikosError::Driver("driver state mutex poisoned".into()))?;
+                let snap = guard
+                    .last_snapshot
+                    .as_ref()
+                    .ok_or_else(|| OptikosError::ElementNotFound {
+                        target: format!("@{ref_id} (no snapshot captured yet)"),
+                    })?;
+                let node =
+                    find_node_by_ref(&snap.roots, *ref_id).ok_or(OptikosError::StaleRef {
+                        snapshot_id: snap.snapshot_id,
+                        ref_id: *ref_id,
+                        current_snapshot_id: current_id,
+                    })?;
+                let proc_name = window_process_for_node(snap, &node);
+                Ok((node, proc_name))
             }
             NodeTarget::StableHash(hash) => {
-                if let Ok(guard) = self.last_snapshot.lock() {
-                    if let Some(snap) = guard.as_ref() {
+                if let Ok(guard) = self.state.lock() {
+                    if let Some(snap) = guard.last_snapshot.as_ref() {
                         if let Some(found) = find_node_by_hash(&snap.roots, *hash) {
-                            return Ok(found);
+                            let proc_name = window_process_for_node(snap, &found);
+                            return Ok((found, proc_name));
                         }
                     }
                 }
@@ -60,21 +136,29 @@ impl MacDriver {
                     &CaptureScope::ActiveWindow,
                     &SnapshotOptions::default(),
                 )?;
-                find_node_by_hash(&fresh.roots, *hash).ok_or_else(|| OptikosError::ElementNotFound {
-                    target: format!("#{hash:016x}"),
-                })
+                let node = find_node_by_hash(&fresh.roots, *hash).ok_or_else(|| {
+                    OptikosError::ElementNotFound {
+                        target: format!("#{hash:016x}"),
+                    }
+                })?;
+                let proc_name = window_process_for_node(&fresh, &node);
+                Ok((node, proc_name))
             }
             NodeTarget::Query(query) => {
-                let mut matches = self.query_nodes(
+                let snap = self.capture_snapshot(
                     &CaptureScope::ActiveWindow,
-                    query,
                     &SnapshotOptions::default(),
                 )?;
+                let matches = query.evaluate(&snap);
                 match matches.len() {
                     0 => Err(OptikosError::ElementNotFound {
                         target: query.raw.clone(),
                     }),
-                    1 => Ok(matches.remove(0)),
+                    1 => {
+                        let node = matches[0].clone();
+                        let proc_name = window_process_for_node(&snap, &node);
+                        Ok((node, proc_name))
+                    }
                     match_count => Err(OptikosError::AmbiguousTarget {
                         query: query.raw.clone(),
                         match_count,
@@ -137,10 +221,17 @@ impl PlatformDriver for MacDriver {
             });
         }
         let id = self.next_snapshot_id.fetch_add(1, Ordering::Relaxed);
-        let snap = crate::tree::capture_mac_snapshot(id, scope, options)?;
-        if let Ok(mut guard) = self.last_snapshot.lock() {
-            *guard = Some(snap.clone());
-        }
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| OptikosError::Driver("driver state mutex poisoned".into()))?;
+        let snap = crate::tree::capture_mac_snapshot_with_registry(
+            id,
+            scope,
+            options,
+            Some(&mut state.handle_registry),
+        )?;
+        state.last_snapshot = Some(snap.clone());
         Ok(snap)
     }
 
@@ -178,9 +269,78 @@ impl PlatformDriver for MacDriver {
                 guidance: "Enable Accessibility access in System Settings -> Privacy & Security -> Accessibility".into(),
             });
         }
-        crate::actions::execute_mac_action(action, options.force_hardware, |target| {
-            self.resolve_node_from_cache(target)
-        })
+
+        let mut audit_ctx: Option<(String, u64, optikos_core::role::Role)> = None;
+        let outcome = crate::actions::execute_mac_action(
+            action,
+            options.force_hardware,
+            |target| {
+                let (node, proc_name) = self.resolve_node_from_cache(target)?;
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| OptikosError::Driver("driver state mutex poisoned".into()))?;
+                state.access_policy.check_actuation(&proc_name)?;
+                state
+                    .guard
+                    .check_and_record(action.verb_tag(), node.stable_hash)?;
+
+                if state.guard_policy.require_confirmation_for_destructive {
+                    let label = node.name.as_deref().unwrap_or("");
+                    if is_destructive_label(label) {
+                        if let Some(hook) = state.confirmation_hook.as_ref() {
+                            match hook.confirm_destructive_action(
+                                &proc_name,
+                                node.role,
+                                label,
+                                action.verb_tag(),
+                            ) {
+                                ConfirmationDecision::Allow => {}
+                                ConfirmationDecision::Deny => {
+                                    return Err(OptikosError::ConfirmationDenied {
+                                        reason: format!(
+                                            "user denied {} on '{label}'",
+                                            action.verb_tag()
+                                        ),
+                                    });
+                                }
+                                ConfirmationDecision::Timeout => {
+                                    return Err(OptikosError::ConfirmationDenied {
+                                        reason: "destructive action confirmation timed out".into(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+
+                audit_ctx = Some((proc_name, node.stable_hash, node.role));
+                Ok(node)
+            },
+        )?;
+
+        if let Some((proc_name, stable_hash, role)) = audit_ctx {
+            if let Ok(state) = self.state.lock() {
+                if let Some(path) = state.guard_policy.audit_log_path.as_deref() {
+                    let ts_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let _ = append_audit_record(
+                        path,
+                        ts_ms,
+                        &proc_name,
+                        stable_hash,
+                        role,
+                        action.verb_tag(),
+                        &format!("{:?}", outcome.status),
+                        outcome.elapsed_ms,
+                    );
+                }
+            }
+        }
+
+        Ok(outcome)
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -225,8 +385,10 @@ impl PlatformDriver for MacDriver {
     }
 
     fn clear_cache(&self) {
-        if let Ok(mut guard) = self.last_snapshot.lock() {
-            *guard = None;
+        if let Ok(mut guard) = self.state.lock() {
+            guard.last_snapshot = None;
+            #[cfg(target_os = "macos")]
+            guard.handle_registry.clear();
         }
         #[cfg(target_os = "macos")]
         crate::actions::clear_mac_handle_cache();
@@ -234,11 +396,24 @@ impl PlatformDriver for MacDriver {
 
     fn resolve_target(&self, target: &NodeTarget) -> OptikosResult<Option<UiNode>> {
         match self.resolve_node_from_cache(target) {
-            Ok(node) => Ok(Some(node)),
+            Ok((node, _)) => Ok(Some(node)),
             Err(OptikosError::ElementNotFound { .. } | OptikosError::StaleRef { .. }) => Ok(None),
             Err(err) => Err(err),
         }
     }
+}
+
+fn window_process_for_node(snap: &UiSnapshot, node: &UiNode) -> String {
+    snap.windows
+        .iter()
+        .find(|w| {
+            node.bounds
+                .as_ref()
+                .is_some_and(|b| b.is_within(&w.bounds))
+        })
+        .or_else(|| snap.windows.first())
+        .map(|w| w.process_name.clone())
+        .unwrap_or_default()
 }
 
 fn find_node_by_ref(nodes: &[UiNode], ref_id: u32) -> Option<UiNode> {

@@ -1,6 +1,6 @@
 #![cfg(target_os = "macos")]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ptr;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -29,6 +29,107 @@ use crate::ax_sys::{
 
 const MAX_FIELD_BYTES: usize = 8192;
 const MAX_LABEL_BYTES: usize = 1024;
+/// Default number of recent snapshots retained in `HandleRegistry` (SPEC §5.4.A).
+pub const DEFAULT_HANDLE_REGISTRY_CAPACITY: usize = 4;
+
+/// Thread-safe, reference-counted wrapper around a retained `AXUIElementRef`.
+pub struct RetainedAxElement(pub CfRef);
+
+// SAFETY: `AXUIElementRef` objects are immutable Mach IPC proxies safe to share across threads.
+unsafe impl Send for RetainedAxElement {}
+unsafe impl Sync for RetainedAxElement {}
+
+impl Clone for RetainedAxElement {
+    fn clone(&self) -> Self {
+        let retained = unsafe { CfRef::retained(self.0.as_ptr()) }
+            .expect("RetainedAxElement always holds a non-null AXUIElementRef");
+        Self(retained)
+    }
+}
+
+impl RetainedAxElement {
+    /// Returns the underlying raw `AXUIElementRef` pointer.
+    #[must_use]
+    pub fn as_ptr(&self) -> AXUIElementRef {
+        self.0.as_ptr()
+    }
+}
+
+struct SnapshotHandles {
+    snapshot_id: u64,
+    by_ref: HashMap<u32, RetainedAxElement>,
+}
+
+/// Bounded ring-buffer registry retaining live `AXUIElementRef` handles across the
+/// most recent snapshots so `act` can target `@ref_id` or `#stable_hash` directly (SPEC §5.4.A).
+pub struct HandleRegistry {
+    max_snapshots: usize,
+    ring: VecDeque<SnapshotHandles>,
+    by_hash: HashMap<u64, RetainedAxElement>,
+}
+
+impl Default for HandleRegistry {
+    fn default() -> Self {
+        Self::new(DEFAULT_HANDLE_REGISTRY_CAPACITY)
+    }
+}
+
+impl HandleRegistry {
+    /// Creates a new `HandleRegistry` retaining at most `max_snapshots` snapshots.
+    #[must_use]
+    pub fn new(max_snapshots: usize) -> Self {
+        Self {
+            max_snapshots: max_snapshots.max(1),
+            ring: VecDeque::new(),
+            by_hash: HashMap::new(),
+        }
+    }
+
+    /// Inserts `(ref_id, stable_hash, handle)` bindings for `snapshot_id`, evicting
+    /// and releasing the oldest snapshot's handles when capacity is exceeded.
+    pub fn insert_snapshot(
+        &mut self,
+        snapshot_id: u64,
+        bindings: Vec<(u32, u64, RetainedAxElement)>,
+    ) {
+        let mut by_ref = HashMap::with_capacity(bindings.len());
+        for (ref_id, stable_hash, handle) in bindings {
+            self.by_hash.insert(stable_hash, handle.clone());
+            by_ref.insert(ref_id, handle);
+        }
+
+        self.ring.push_back(SnapshotHandles {
+            snapshot_id,
+            by_ref,
+        });
+
+        while self.ring.len() > self.max_snapshots {
+            self.ring.pop_front();
+        }
+    }
+
+    /// Looks up a retained `AXUIElementRef` by `(snapshot_id, ref_id)`.
+    #[must_use]
+    pub fn get_by_ref(&self, snapshot_id: u64, ref_id: u32) -> Option<RetainedAxElement> {
+        self.ring
+            .iter()
+            .rev()
+            .find(|entry| entry.snapshot_id == snapshot_id)
+            .and_then(|entry| entry.by_ref.get(&ref_id).cloned())
+    }
+
+    /// Looks up the most recently seen retained `AXUIElementRef` by `stable_hash`.
+    #[must_use]
+    pub fn get_by_hash(&self, stable_hash: u64) -> Option<RetainedAxElement> {
+        self.by_hash.get(&stable_hash).cloned()
+    }
+
+    /// Releases all retained `AXUIElementRef` handles immediately.
+    pub fn clear(&mut self) {
+        self.ring.clear();
+        self.by_hash.clear();
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct MacWindowMeta {
@@ -240,6 +341,16 @@ pub fn capture_mac_snapshot(
     scope: &CaptureScope,
     options: &SnapshotOptions,
 ) -> OptikosResult<UiSnapshot> {
+    capture_mac_snapshot_with_registry(snapshot_id, scope, options, None)
+}
+
+/// Captures a `UiSnapshot` and optionally records retained `AXUIElementRef` handles into `registry`.
+pub fn capture_mac_snapshot_with_registry(
+    snapshot_id: u64,
+    scope: &CaptureScope,
+    options: &SnapshotOptions,
+    mut registry: Option<&mut HandleRegistry>,
+) -> OptikosResult<UiSnapshot> {
     let start = Instant::now();
     let displays = enumerate_displays();
     let all_windows = enumerate_windows();
@@ -303,6 +414,8 @@ pub fn capture_mac_snapshot(
     let mut win_contexts: Vec<WindowContext> = Vec::new();
     let mut seen_pids: HashSet<i32> = HashSet::new();
     let mut used_hashes: HashSet<u64> = HashSet::new();
+    let mut temp_handles: HashMap<u32, RetainedAxElement> = HashMap::new();
+    let mut next_temp_id: u32 = 1;
 
     for win_meta in &target_windows {
         win_contexts.push(WindowContext {
@@ -344,6 +457,8 @@ pub fn capture_mac_snapshot(
                 &mut raw_visited,
                 &mut truncated,
                 &mut visited_ptrs,
+                registry.as_ref().map(|_| &mut temp_handles),
+                &mut next_temp_id,
             )
         } {
             let mut app_roots = vec![app_node];
@@ -360,6 +475,15 @@ pub fn capture_mac_snapshot(
         truncated_by_depth_or_budget: truncated,
     };
     prune_and_number_roots(&mut roots, options, &mut stats);
+
+    if let Some(reg) = registry.as_deref_mut() {
+        let mut bindings = Vec::new();
+        for root in &roots {
+            collect_handle_bindings(root, &temp_handles, &mut bindings);
+        }
+        reg.insert_snapshot(snapshot_id, bindings);
+    }
+
     stats.capture_duration_ms = start.elapsed().as_millis() as u64;
 
     let timestamp_ms = SystemTime::now()
@@ -376,6 +500,19 @@ pub fn capture_mac_snapshot(
     Ok(snap)
 }
 
+fn collect_handle_bindings(
+    node: &UiNode,
+    temp_handles: &HashMap<u32, RetainedAxElement>,
+    out: &mut Vec<(u32, u64, RetainedAxElement)>,
+) {
+    if let Some(handle) = temp_handles.get(&node.ref_id) {
+        out.push((node.ref_id, node.stable_hash, handle.clone()));
+    }
+    for child in &node.children {
+        collect_handle_bindings(child, temp_handles, out);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn walk_ax_element(
     elem: AXUIElementRef,
@@ -388,6 +525,8 @@ unsafe fn walk_ax_element(
     raw_visited: &mut usize,
     truncated: &mut bool,
     visited_ptrs: &mut HashSet<usize>,
+    mut temp_handles: Option<&mut HashMap<u32, RetainedAxElement>>,
+    next_temp_id: &mut u32,
 ) -> Option<UiNode> {
     if elem.is_null() {
         return None;
@@ -494,6 +633,14 @@ unsafe fn walk_ax_element(
     };
 
     let mut node = UiNode::new(role, caps);
+    node.ref_id = *next_temp_id;
+    *next_temp_id = next_temp_id.saturating_add(1);
+    if let Some(map) = temp_handles.as_deref_mut() {
+        if let Some(retained) = unsafe { CfRef::retained(elem) } {
+            map.insert(node.ref_id, RetainedAxElement(retained));
+        }
+    }
+
     node.name = title.filter(|s| !s.is_empty());
     node.description = description.filter(|s| !s.is_empty());
     node.placeholder = placeholder.filter(|s| !s.is_empty());
@@ -541,6 +688,8 @@ unsafe fn walk_ax_element(
                     raw_visited,
                     truncated,
                     visited_ptrs,
+                    temp_handles.as_deref_mut(),
+                    next_temp_id,
                 )
             } {
                 node.children.push(child_node);
