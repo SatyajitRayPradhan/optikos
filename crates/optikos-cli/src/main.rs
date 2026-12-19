@@ -1,5 +1,7 @@
 pub mod args;
+pub mod daemon;
 pub mod dispatch;
+pub mod mcp_sse;
 
 use std::env;
 use std::fs;
@@ -17,6 +19,7 @@ use optikos_core::snapshot::{CaptureScope, SnapshotOptions};
 use serde_json::{json, Value};
 
 use crate::args::{parse_cli_args, Command, HELP_TEXT};
+use crate::daemon::DaemonCommand;
 use crate::dispatch::create_platform_driver;
 
 fn main() -> ExitCode {
@@ -28,6 +31,13 @@ fn main() -> ExitCode {
             ExitCode::from(code)
         }
     }
+}
+
+fn build_runtime() -> OptikosResult<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| OptikosError::Driver(format!("failed to initialize tokio runtime: {e}")))
 }
 
 fn run() -> OptikosResult<()> {
@@ -90,6 +100,14 @@ fn run() -> OptikosResult<()> {
             }
             Ok(())
         }
+        Command::Daemon {
+            socket,
+            idle_timeout_sec,
+        } => {
+            let driver = create_platform_driver()?;
+            let rt = build_runtime()?;
+            rt.block_on(daemon::run_server(driver, socket, idle_timeout_sec))
+        }
         Command::Snapshot {
             scope,
             snap_opts,
@@ -97,37 +115,47 @@ fn run() -> OptikosResult<()> {
             binary,
             delta,
             out_path,
+            use_daemon,
+            socket,
         } => {
+            if use_daemon {
+                let rt = build_runtime()?;
+                let resp = rt.block_on(daemon::send_request(
+                    socket.as_deref(),
+                    DaemonCommand::Snapshot {
+                        scope,
+                        snap_opts,
+                        fmt_opts,
+                        binary,
+                        delta,
+                    },
+                ))?;
+                if !resp.ok {
+                    return Err(OptikosError::Driver(
+                        resp.error.unwrap_or_else(|| "daemon snapshot failed".into()),
+                    ));
+                }
+                if let Some(frame) = resp.binary_frame {
+                    write_bytes_output(out_path.as_deref(), &frame)?;
+                } else if let Some(text) = resp.text {
+                    write_text_output(out_path.as_deref(), &text)?;
+                }
+                return Ok(());
+            }
+
             if delta {
                 return Err(OptikosError::InvalidArgument(
-                    "--delta requires a prior snapshot baseline (persistent daemon mode)".into(),
+                    "--delta requires a prior snapshot baseline; run `optikos daemon` and pass --daemon".into(),
                 ));
             }
             let driver = create_platform_driver()?;
             let snapshot = driver.capture_snapshot(&scope, &snap_opts)?;
             if binary {
                 let frame = encode_binary_frame(&snapshot)?;
-                if let Some(path) = out_path {
-                    fs::write(&path, &frame).map_err(|e| {
-                        OptikosError::Driver(format!("failed to write snapshot to '{path}': {e}"))
-                    })?;
-                } else {
-                    let stdout = io::stdout();
-                    let mut out = stdout.lock();
-                    out.write_all(&frame)
-                        .map_err(|e| OptikosError::Driver(e.to_string()))?;
-                    out.flush()
-                        .map_err(|e| OptikosError::Driver(e.to_string()))?;
-                }
+                write_bytes_output(out_path.as_deref(), &frame)?;
             } else {
                 let rendered = encode_snapshot(&snapshot, fmt_opts)?;
-                if let Some(path) = out_path {
-                    fs::write(&path, rendered.as_bytes()).map_err(|e| {
-                        OptikosError::Driver(format!("failed to write snapshot to '{path}': {e}"))
-                    })?;
-                } else {
-                    print!("{rendered}");
-                }
+                write_text_output(out_path.as_deref(), &rendered)?;
             }
             Ok(())
         }
@@ -136,7 +164,32 @@ fn run() -> OptikosResult<()> {
             query,
             snap_opts,
             json,
+            use_daemon,
+            socket,
         } => {
+            if use_daemon {
+                let rt = build_runtime()?;
+                let resp = rt.block_on(daemon::send_request(
+                    socket.as_deref(),
+                    DaemonCommand::Query {
+                        scope,
+                        query: query.clone(),
+                        snap_opts,
+                    },
+                ))?;
+                if !resp.ok {
+                    return Err(OptikosError::Driver(
+                        resp.error.unwrap_or_else(|| "daemon query failed".into()),
+                    ));
+                }
+                if let Some(val) = resp.json {
+                    let out = serde_json::to_string_pretty(&val)
+                        .map_err(|e| OptikosError::Codec(e.to_string()))?;
+                    println!("{out}");
+                }
+                return Ok(());
+            }
+
             let driver = create_platform_driver()?;
             let matches = driver.query_nodes(&scope, &query, &snap_opts)?;
             if json {
@@ -173,7 +226,28 @@ fn run() -> OptikosResult<()> {
             action,
             act_opts,
             json,
+            use_daemon,
+            socket,
         } => {
+            if use_daemon {
+                let rt = build_runtime()?;
+                let resp = rt.block_on(daemon::send_request(
+                    socket.as_deref(),
+                    DaemonCommand::Act { action, act_opts },
+                ))?;
+                if !resp.ok {
+                    return Err(OptikosError::Driver(
+                        resp.error.unwrap_or_else(|| "daemon act failed".into()),
+                    ));
+                }
+                if let Some(val) = resp.json {
+                    let out = serde_json::to_string_pretty(&val)
+                        .map_err(|e| OptikosError::Codec(e.to_string()))?;
+                    println!("{out}");
+                }
+                return Ok(());
+            }
+
             let driver = create_platform_driver()?;
             let outcome = driver.execute_action(&action, &act_opts)?;
             if json {
@@ -194,7 +268,31 @@ fn run() -> OptikosResult<()> {
             }
             Ok(())
         }
-        Command::Watch { filter, max_events } => {
+        Command::Watch {
+            filter,
+            max_events,
+            use_daemon,
+            socket,
+        } => {
+            if use_daemon {
+                let rt = build_runtime()?;
+                let resp = rt.block_on(daemon::send_request(
+                    socket.as_deref(),
+                    DaemonCommand::Watch { filter, max_events },
+                ))?;
+                if !resp.ok {
+                    return Err(OptikosError::Driver(
+                        resp.error.unwrap_or_else(|| "daemon watch failed".into()),
+                    ));
+                }
+                if let Some(ev) = resp.event {
+                    let line = serde_json::to_string(&ev)
+                        .map_err(|e| OptikosError::Codec(e.to_string()))?;
+                    println!("{line}");
+                }
+                return Ok(());
+            }
+
             let driver = create_platform_driver()?;
             let stream = driver.subscribe_events(filter)?;
             let mut count: usize = 0;
@@ -217,7 +315,38 @@ fn run() -> OptikosResult<()> {
             }
             Ok(())
         }
-        Command::Mcp => run_mcp_stdio_server(),
+        Command::Mcp { sse, bind } => {
+            if sse {
+                let driver = create_platform_driver()?;
+                let rt = build_runtime()?;
+                rt.block_on(mcp_sse::run_mcp_sse(&bind, driver, handle_mcp_rpc))
+            } else {
+                run_mcp_stdio_server()
+            }
+        }
+    }
+}
+
+fn write_bytes_output(out_path: Option<&str>, bytes: &[u8]) -> OptikosResult<()> {
+    if let Some(path) = out_path {
+        fs::write(path, bytes)
+            .map_err(|e| OptikosError::Driver(format!("failed to write snapshot to '{path}': {e}")))
+    } else {
+        let stdout = io::stdout();
+        let mut out = stdout.lock();
+        out.write_all(bytes)
+            .map_err(|e| OptikosError::Driver(e.to_string()))?;
+        out.flush().map_err(|e| OptikosError::Driver(e.to_string()))
+    }
+}
+
+fn write_text_output(out_path: Option<&str>, text: &str) -> OptikosResult<()> {
+    if let Some(path) = out_path {
+        fs::write(path, text.as_bytes())
+            .map_err(|e| OptikosError::Driver(format!("failed to write snapshot to '{path}': {e}")))
+    } else {
+        print!("{text}");
+        Ok(())
     }
 }
 
@@ -251,94 +380,100 @@ fn run_mcp_stdio_server() -> OptikosResult<()> {
 
         let id = req.get("id").cloned().unwrap_or(Value::Null);
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-
         if id.is_null() && method.starts_with("notifications/") {
             continue;
         }
 
-        let response = match method {
-            "initialize" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": { "tools": {} },
-                    "serverInfo": {
-                        "name": "optikos",
-                        "version": env!("CARGO_PKG_VERSION")
-                    }
-                }
-            }),
-            "tools/list" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "tools": [
-                        {
-                            "name": "desktop_snapshot",
-                            "description": "Capture a normalized semantic UI tree of the active window or desktop in CompactDsl format.",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {
-                                    "scope": { "type": "string", "enum": ["active", "desktop"], "default": "active" },
-                                    "interactive_only": { "type": "boolean", "default": false },
-                                    "max_tokens": { "type": "integer", "default": 2048 }
-                                }
-                            }
-                        },
-                        {
-                            "name": "desktop_query",
-                            "description": "Find UI controls matching a SelectorQuery DSL expression (e.g. 'role=Button && name~=\"Save\"').",
-                            "inputSchema": {
-                                "type": "object",
-                                "required": ["selector"],
-                                "properties": {
-                                    "selector": { "type": "string" },
-                                    "scope": { "type": "string", "enum": ["active", "desktop"], "default": "active" }
-                                }
-                            }
-                        },
-                        {
-                            "name": "desktop_act",
-                            "description": "Execute a deterministic UI action (click, set_text, toggle, select, focus, key) on a target (@ref, #hash, or selector).",
-                            "inputSchema": {
-                                "type": "object",
-                                "required": ["verb"],
-                                "properties": {
-                                    "verb": { "type": "string", "enum": ["click", "double_click", "right_click", "set_text", "toggle", "select", "focus"] },
-                                    "target": { "type": "string" },
-                                    "text": { "type": "string" }
-                                }
-                            }
-                        },
-                        {
-                            "name": "desktop_watch",
-                            "description": "Collect real-time OS accessibility events for a bounded duration or event count.",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {
-                                    "max_events": { "type": "integer", "default": 10 },
-                                    "timeout_ms": { "type": "integer", "default": 2000 },
-                                    "pid": { "type": "integer" }
-                                }
-                            }
-                        }
-                    ]
-                }
-            }),
-            "tools/call" => handle_mcp_tool_call(driver.as_ref(), &id, req.get("params")),
-            _ => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": -32601, "message": format!("Method not found: {method}") }
-            }),
-        };
-
+        let response = handle_mcp_rpc(driver.as_ref(), &req);
         writeln!(out, "{response}").map_err(|e| OptikosError::Driver(e.to_string()))?;
         out.flush().map_err(|e| OptikosError::Driver(e.to_string()))?;
     }
 
     Ok(())
+}
+
+/// Shared JSON-RPC 2.0 dispatcher used by both `stdio` and `SSE` MCP transports.
+fn handle_mcp_rpc(driver: &dyn PlatformDriver, req: &Value) -> Value {
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+
+    match method {
+        "initialize" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": {
+                    "name": "optikos",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }
+        }),
+        "tools/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": [
+                    {
+                        "name": "desktop_snapshot",
+                        "description": "Capture a normalized semantic UI tree of the active window or desktop in CompactDsl format.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "scope": { "type": "string", "enum": ["active", "desktop"], "default": "active" },
+                                "interactive_only": { "type": "boolean", "default": false },
+                                "max_tokens": { "type": "integer", "default": 2048 }
+                            }
+                        }
+                    },
+                    {
+                        "name": "desktop_query",
+                        "description": "Find UI controls matching a SelectorQuery DSL expression (e.g. 'role=Button && name~=\"Save\"').",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["selector"],
+                            "properties": {
+                                "selector": { "type": "string" },
+                                "scope": { "type": "string", "enum": ["active", "desktop"], "default": "active" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "desktop_act",
+                        "description": "Execute a deterministic UI action (click, set_text, toggle, select, focus, key) on a target (@ref, #hash, or selector).",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["verb"],
+                            "properties": {
+                                "verb": { "type": "string", "enum": ["click", "double_click", "right_click", "set_text", "toggle", "select", "focus"] },
+                                "target": { "type": "string" },
+                                "text": { "type": "string" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "desktop_watch",
+                        "description": "Collect real-time OS accessibility events for a bounded duration or event count.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "max_events": { "type": "integer", "default": 10 },
+                                "timeout_ms": { "type": "integer", "default": 2000 },
+                                "pid": { "type": "integer" }
+                            }
+                        }
+                    }
+                ]
+            }
+        }),
+        "tools/call" => handle_mcp_tool_call(driver, &id, req.get("params")),
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("Method not found: {method}") }
+        }),
+    }
 }
 
 fn handle_mcp_tool_call(driver: &dyn PlatformDriver, id: &Value, params: Option<&Value>) -> Value {

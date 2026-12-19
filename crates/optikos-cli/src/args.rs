@@ -1,6 +1,6 @@
 use optikos_core::action::{
-    Action, ActionOptions, KeyCode, ModifierMask, MouseButton, ScrollAmount, ScrollDirection,
-    SettlePolicy, TextEntryMode,
+    Action, ActionOptions, DEFAULT_MAX_SCROLL_PAGES, KeyCode, ModifierMask, MouseButton,
+    ScrollAmount, ScrollDirection, SettlePolicy, TextEntryMode,
 };
 use optikos_core::codec::{FormatOptions, OutputFormat};
 use optikos_core::error::{OptikosError, OptikosResult};
@@ -10,6 +10,12 @@ use optikos_core::node::ToggleState;
 use optikos_core::query::{NodeTarget, SelectorQuery};
 use optikos_core::snapshot::{CaptureScope, SnapshotOptions};
 
+/// Default bind address for `optikos mcp --sse`.
+pub const DEFAULT_MCP_SSE_BIND: &str = "127.0.0.1:3777";
+
+/// Default idle shutdown timeout for `optikos daemon` in seconds (0 = never exit).
+pub const DEFAULT_DAEMON_IDLE_TIMEOUT_SEC: u64 = 0;
+
 /// Parsed top-level CLI subcommand (SPEC §9.3.A).
 #[derive(Debug, Clone)]
 pub enum Command {
@@ -18,6 +24,10 @@ pub enum Command {
     Doctor {
         json: bool,
     },
+    Daemon {
+        socket: Option<String>,
+        idle_timeout_sec: u64,
+    },
     Snapshot {
         scope: CaptureScope,
         snap_opts: SnapshotOptions,
@@ -25,23 +35,34 @@ pub enum Command {
         binary: bool,
         delta: bool,
         out_path: Option<String>,
+        use_daemon: bool,
+        socket: Option<String>,
     },
     Query {
         scope: CaptureScope,
         query: SelectorQuery,
         snap_opts: SnapshotOptions,
         json: bool,
+        use_daemon: bool,
+        socket: Option<String>,
     },
     Act {
         action: Action,
         act_opts: ActionOptions,
         json: bool,
+        use_daemon: bool,
+        socket: Option<String>,
     },
     Watch {
         filter: EventFilter,
         max_events: Option<usize>,
+        use_daemon: bool,
+        socket: Option<String>,
     },
-    Mcp,
+    Mcp {
+        sse: bool,
+        bind: String,
+    },
 }
 
 pub const HELP_TEXT: &str = "\
@@ -52,17 +73,21 @@ USAGE:
 
 COMMANDS:
     doctor      Check OS accessibility permissions, COM/bus readiness, and display DPI
+    daemon      Run the persistent local IPC daemon (Named Pipe / 0600 Unix socket)
     snapshot    Capture and render the semantic UI tree for a window or desktop
     query       Evaluate a SelectorQuery expression against the live UI tree
     act         Execute a deterministic UI action (click, set-text, toggle, key, etc.)
     watch       Stream real-time OS accessibility events as JSONL
-    mcp         Run the Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio
+    mcp         Run the Model Context Protocol (MCP) JSON-RPC 2.0 server (stdio or --sse)
 
-COMMON OPTIONS:
+DAEMON & COMMON OPTIONS:
+    --daemon                Route command through a running `optikos daemon` instance
+    --socket <PATH>         Override local IPC socket / Named Pipe path
+    --idle-timeout <SEC>    Daemon auto-exit timeout in seconds (default: 0 = never)
     --scope <active|desktop|pid:<N>|hwnd:<HEX>|title:<TEXT>|ref:<N>|hash:<HEX>>
     --format <dsl|json|json-pretty|binary>
     --binary                Emit versioned OPTK binary wire frame (MessagePack + CRC32)
-    --delta                 Emit incremental delta when a prior snapshot is available
+    --delta                 Emit incremental delta against cached daemon baseline
     --max-depth <N>         Maximum tree traversal depth (default: 32)
     --max-nodes <N>         Maximum emitted nodes (default: 2500)
     --timeout-ms <N>        Wall-clock capture budget in milliseconds (default: 1500)
@@ -75,11 +100,13 @@ COMMON OPTIONS:
     --raw-meta              Include native OS automation_id/class_name metadata
     --out <PATH>            Write snapshot output to a file instead of stdout
     --json                  Emit structured JSON output
+    --sse                   Serve MCP over HTTP Server-Sent Events instead of stdio
+    --bind <HOST:PORT>      Bind address for `mcp --sse` (default: 127.0.0.1:3777)
     -h, --help              Print help information
     -V, --version           Print version information
 
 ACT VERBS:
-    optikos act click <target> [--hardware] [--semantic-only] [--restore-cursor]
+    optikos act click <target> [--hardware] [--semantic-only] [--restore-cursor] [--scroll-to-find]
     optikos act double-click <target>
     optikos act right-click <target>
     optikos act set-text <target> <text> [--append] [--mode <auto|semantic|keys|paste>]
@@ -89,6 +116,7 @@ ACT VERBS:
     optikos act expand <target>
     optikos act collapse <target>
     optikos act scroll-into-view <target>
+    optikos act realize-item <target>
     optikos act focus <target>
     optikos act scroll <up|down|left|right> [--target <target>] [--amount <page|line|px:N>]
     optikos act set-range <target> <value>
@@ -115,11 +143,12 @@ where
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => Ok(Command::Version),
         "doctor" => parse_doctor(&raw[1..]),
+        "daemon" => parse_daemon(&raw[1..]),
         "snapshot" => parse_snapshot(&raw[1..]),
         "query" => parse_query(&raw[1..]),
         "act" => parse_act(&raw[1..]),
         "watch" => parse_watch(&raw[1..]),
-        "mcp" => Ok(Command::Mcp),
+        "mcp" => parse_mcp(&raw[1..]),
         other => Err(OptikosError::InvalidArgument(format!(
             "unknown subcommand '{other}' (run `optikos --help`)"
         ))),
@@ -142,6 +171,67 @@ fn parse_doctor(args: &[String]) -> OptikosResult<Command> {
     Ok(Command::Doctor { json })
 }
 
+fn parse_daemon(args: &[String]) -> OptikosResult<Command> {
+    let mut socket = None;
+    let mut idle_timeout_sec = DEFAULT_DAEMON_IDLE_TIMEOUT_SEC;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(Command::Help),
+            "--socket" => {
+                i += 1;
+                socket = Some(require_value(args, i, "--socket")?.to_owned());
+            }
+            "--idle-timeout" => {
+                i += 1;
+                idle_timeout_sec = parse_u64(
+                    require_value(args, i, "--idle-timeout")?,
+                    "--idle-timeout",
+                )?;
+            }
+            other => {
+                return Err(OptikosError::InvalidArgument(format!(
+                    "unknown option '{other}' for `daemon`"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    Ok(Command::Daemon {
+        socket,
+        idle_timeout_sec,
+    })
+}
+
+fn parse_mcp(args: &[String]) -> OptikosResult<Command> {
+    let mut sse = false;
+    let mut bind = DEFAULT_MCP_SSE_BIND.to_owned();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(Command::Help),
+            "--sse" => sse = true,
+            "--stdio" => sse = false,
+            "--bind" => {
+                i += 1;
+                bind = require_value(args, i, "--bind")?.to_owned();
+                sse = true;
+            }
+            other => {
+                return Err(OptikosError::InvalidArgument(format!(
+                    "unknown option '{other}' for `mcp`"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    Ok(Command::Mcp { sse, bind })
+}
+
 fn parse_snapshot(args: &[String]) -> OptikosResult<Command> {
     let mut scope = CaptureScope::ActiveWindow;
     let mut snap_opts = SnapshotOptions::default();
@@ -149,11 +239,19 @@ fn parse_snapshot(args: &[String]) -> OptikosResult<Command> {
     let mut binary = false;
     let mut delta = false;
     let mut out_path = None;
+    let mut use_daemon = false;
+    let mut socket = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => return Ok(Command::Help),
+            "--daemon" => use_daemon = true,
+            "--socket" => {
+                i += 1;
+                socket = Some(require_value(args, i, "--socket")?.to_owned());
+                use_daemon = true;
+            }
             "--scope" => {
                 i += 1;
                 let val = require_value(args, i, "--scope")?;
@@ -225,6 +323,8 @@ fn parse_snapshot(args: &[String]) -> OptikosResult<Command> {
         binary,
         delta,
         out_path,
+        use_daemon,
+        socket,
     })
 }
 
@@ -239,11 +339,19 @@ fn parse_query(args: &[String]) -> OptikosResult<Command> {
     let mut snap_opts = SnapshotOptions::default();
     let mut json = false;
     let mut raw_query: Option<String> = None;
+    let mut use_daemon = false;
+    let mut socket = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => return Ok(Command::Help),
+            "--daemon" => use_daemon = true,
+            "--socket" => {
+                i += 1;
+                socket = Some(require_value(args, i, "--socket")?.to_owned());
+                use_daemon = true;
+            }
             "--scope" => {
                 i += 1;
                 scope = parse_scope(require_value(args, i, "--scope")?)?;
@@ -289,6 +397,8 @@ fn parse_query(args: &[String]) -> OptikosResult<Command> {
         query,
         snap_opts,
         json,
+        use_daemon,
+        socket,
     })
 }
 
@@ -304,8 +414,13 @@ fn parse_act(args: &[String]) -> OptikosResult<Command> {
 
     let verb = args[0].as_str();
     let rest = &args[1..];
-    let mut act_opts = ActionOptions::default();
+    let mut act_opts = ActionOptions {
+        max_scroll_pages: DEFAULT_MAX_SCROLL_PAGES,
+        ..ActionOptions::default()
+    };
     let mut json = false;
+    let mut use_daemon = false;
+    let mut socket = None;
     let mut positionals: Vec<String> = Vec::new();
     let mut append_mode = false;
     let mut entry_mode = TextEntryMode::Auto;
@@ -319,12 +434,26 @@ fn parse_act(args: &[String]) -> OptikosResult<Command> {
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
+            "--daemon" => use_daemon = true,
+            "--socket" => {
+                i += 1;
+                socket = Some(require_value(rest, i, "--socket")?.to_owned());
+                use_daemon = true;
+            }
             "--json" => json = true,
             "--hardware" => act_opts.force_hardware = true,
             "--semantic-only" => act_opts.semantic_only = true,
             "--allow-first" => act_opts.allow_first_match = true,
             "--restore-cursor" => act_opts.restore_cursor = true,
             "--no-scroll" => act_opts.auto_scroll_into_view = false,
+            "--scroll-to-find" => act_opts.scroll_to_find = true,
+            "--max-scroll-pages" => {
+                i += 1;
+                act_opts.max_scroll_pages = parse_u32(
+                    require_value(rest, i, "--max-scroll-pages")?,
+                    "--max-scroll-pages",
+                )?;
+            }
             "--append" => append_mode = true,
             "--expected-snapshot" => {
                 i += 1;
@@ -440,6 +569,9 @@ fn parse_act(args: &[String]) -> OptikosResult<Command> {
         },
         "scroll-into-view" => Action::ScrollIntoView {
             target: parse_req_target(&positionals, 0, "scroll-into-view")?,
+        },
+        "realize-item" => Action::RealizeItem {
+            target: parse_req_target(&positionals, 0, "realize-item")?,
         },
         "focus" => Action::Focus {
             target: parse_req_target(&positionals, 0, "focus")?,
@@ -573,17 +705,27 @@ fn parse_act(args: &[String]) -> OptikosResult<Command> {
         action,
         act_opts,
         json,
+        use_daemon,
+        socket,
     })
 }
 
 fn parse_watch(args: &[String]) -> OptikosResult<Command> {
     let mut filter = EventFilter::default();
     let mut max_events: Option<usize> = None;
+    let mut use_daemon = false;
+    let mut socket = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => return Ok(Command::Help),
+            "--daemon" => use_daemon = true,
+            "--socket" => {
+                i += 1;
+                socket = Some(require_value(args, i, "--socket")?.to_owned());
+                use_daemon = true;
+            }
             "--pid" => {
                 i += 1;
                 filter.pid = Some(parse_u32(require_value(args, i, "--pid")?, "--pid")?);
@@ -638,7 +780,12 @@ fn parse_watch(args: &[String]) -> OptikosResult<Command> {
         i += 1;
     }
 
-    Ok(Command::Watch { filter, max_events })
+    Ok(Command::Watch {
+        filter,
+        max_events,
+        use_daemon,
+        socket,
+    })
 }
 
 fn require_value<'a>(args: &'a [String], idx: usize, flag: &str) -> OptikosResult<&'a str> {
@@ -798,7 +945,11 @@ fn parse_usize(raw: &str, label: &str) -> OptikosResult<usize> {
 }
 
 fn parse_key_chord(raw: &str) -> OptikosResult<(ModifierMask, KeyCode)> {
-    let parts: Vec<&str> = raw.split('+').map(str::trim).filter(|s| !s.is_empty()).collect();
+    let parts: Vec<&str> = raw
+        .split('+')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
     if parts.is_empty() {
         return Err(OptikosError::InvalidArgument("empty key chord".into()));
     }
