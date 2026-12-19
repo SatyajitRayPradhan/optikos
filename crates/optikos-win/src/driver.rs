@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use optikos_core::action::{
     Action, ActionOptions, ActionOutcome, ExecutionStatus, MouseButton, ResolvedTargetInfo,
-    SettlePolicy,
+    ScrollAmount, ScrollDirection, SettlePolicy,
 };
 use optikos_core::capabilities::Capabilities;
 use optikos_core::driver::{PermissionReport, PlatformDriver};
@@ -28,7 +28,8 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, UIA_CONTROLTYPE_ID,
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationVirtualizedItemPattern,
+    UIA_CONTROLTYPE_ID, UIA_VirtualizedItemPatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetWindowThreadProcessId, IsWindow, WindowFromPoint, GA_ROOT,
@@ -43,6 +44,7 @@ use crate::input::{
     send_mouse_move, send_mouse_wheel, uia_invoke, uia_scroll_container, uia_scroll_into_view,
     uia_select, uia_set_expanded, uia_set_range_value, uia_toggle,
 };
+use crate::mta_worker::MtaWorker;
 use crate::tree::{extract_window_tree, WinHandleCache};
 use crate::uia_map::{extract_cached_patterns, map_control_type_to_role};
 use crate::window::{
@@ -62,6 +64,7 @@ struct DriverState {
 /// Native Windows UI Automation + Win32 `PlatformDriver` implementation (SPEC §10.1).
 pub struct WindowsDriver {
     uia: IUIAutomation,
+    _mta_worker: MtaWorker,
     next_snapshot_id: AtomicU64,
     mutation_clock: Arc<MutationClock>,
     subscriber_hub: Arc<SubscriberHub>,
@@ -74,10 +77,13 @@ unsafe impl Send for WindowsDriver {}
 unsafe impl Sync for WindowsDriver {}
 
 impl WindowsDriver {
-    /// Initializes COM (MTA), creates the `CUIAutomation` singleton, and registers
-    /// global UIA event listeners for `SettlePolicy::UntilTreeQuiet` and `subscribe_events`.
+    /// Initializes COM (MTA), creates the `CUIAutomation` singleton, spawns the
+    /// dedicated MTA worker thread, and registers global UIA event listeners for
+    /// `SettlePolicy::UntilTreeQuiet` and `subscribe_events`.
     pub fn new() -> OptikosResult<Self> {
         ensure_per_monitor_v2_dpi();
+
+        let mta_worker = MtaWorker::spawn()?;
 
         unsafe {
             // S_FALSE (0x00000001) or RPC_E_CHANGED_MODE (0x80010106) are acceptable if the
@@ -111,6 +117,7 @@ impl WindowsDriver {
 
         Ok(Self {
             uia,
+            _mta_worker: mta_worker,
             next_snapshot_id: AtomicU64::new(1),
             mutation_clock,
             subscriber_hub,
@@ -237,6 +244,32 @@ impl WindowsDriver {
                     .capture_snapshot(&CaptureScope::ActiveWindow, &SnapshotOptions::default())?;
                 let matches = query.evaluate(&snap);
                 if matches.is_empty() {
+                    if options.scroll_to_find {
+                        let max_pages = options.max_scroll_pages.max(1);
+                        for _ in 0..max_pages {
+                            let _ = send_mouse_wheel(
+                                None,
+                                ScrollDirection::Down,
+                                ScrollAmount::Page,
+                            );
+                            thread::sleep(Duration::from_millis(60));
+                            let next_snap = self.capture_snapshot(
+                                &CaptureScope::ActiveWindow,
+                                &SnapshotOptions::default(),
+                            )?;
+                            let found = query.evaluate(&next_snap);
+                            if !found.is_empty() {
+                                let node = found[0].clone();
+                                let elem = self.state.lock().ok().and_then(|s| {
+                                    s.handle_cache
+                                        .get_by_ref(next_snap.snapshot_id, node.ref_id)
+                                });
+                                let proc_name = window_process_for_node(&next_snap, &node);
+                                return Ok((node, elem, proc_name));
+                            }
+                        }
+                    }
+
                     return Err(OptikosError::ElementNotFound {
                         target: query.raw.clone(),
                     });
@@ -855,6 +888,14 @@ impl WindowsDriver {
                 Ok(ExecutionStatus::ExecutedSemantic)
             }
 
+            Action::RealizeItem { .. } => {
+                let el = elem_opt.ok_or_else(|| {
+                    OptikosError::Driver("RealizeItem requires live UIA element handle".into())
+                })?;
+                uia_realize_item(el)?;
+                Ok(ExecutionStatus::ExecutedSemantic)
+            }
+
             Action::SetText {
                 text,
                 clear_first,
@@ -1011,6 +1052,14 @@ impl WindowsDriver {
 
         Ok(center)
     }
+}
+
+fn uia_realize_item(el: &IUIAutomationElement) -> OptikosResult<()> {
+    let pat: IUIAutomationVirtualizedItemPattern =
+        unsafe { el.GetCurrentPatternAs(UIA_VirtualizedItemPatternId) }
+            .map_err(|e| OptikosError::Driver(format!("VirtualizedItemPattern unavailable: {e}")))?;
+    unsafe { pat.Realize() }
+        .map_err(|e| OptikosError::Driver(format!("VirtualizedItemPattern::Realize failed: {e}")))
 }
 
 fn window_process_for_node(snap: &UiSnapshot, node: &UiNode) -> String {

@@ -1,3 +1,5 @@
+#![allow(non_upper_case_globals)]
+
 use optikos_core::capabilities::Capabilities;
 use optikos_core::node::{NodeValue, REDACTED_VALUE, ToggleState};
 use optikos_core::role::Role;

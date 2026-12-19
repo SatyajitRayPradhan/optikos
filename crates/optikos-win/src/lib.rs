@@ -10,6 +10,8 @@ pub mod events;
 #[cfg(windows)]
 pub mod input;
 #[cfg(windows)]
+pub mod mta_worker;
+#[cfg(windows)]
 pub mod tree;
 #[cfg(windows)]
 pub mod uia_map;
