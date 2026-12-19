@@ -5,6 +5,12 @@ use crate::geometry::Point;
 use crate::node::ToggleState;
 use crate::query::{NodeTarget, SelectorQuery};
 
+/// Default ceiling of viewport scroll iterations for bounded `ScrollFind` loops (SPEC §7.1.B).
+pub const DEFAULT_MAX_SCROLL_PAGES: u32 = 20;
+
+/// Scroll percentage threshold at which a `ScrollFind` loop halts at the end of a container (SPEC §7.1.B).
+pub const SCROLL_END_PERCENT: f64 = 99.9;
+
 /// Mouse button variants for pointer synthesis actions (SPEC §6.1.A).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum MouseButton {
@@ -142,6 +148,10 @@ pub enum Action {
     ScrollIntoView {
         target: NodeTarget,
     },
+    /// Forces a `VIRTUALIZED` placeholder item to materialize its semantic subtree (SPEC §7.1.B).
+    RealizeItem {
+        target: NodeTarget,
+    },
 
     // --- Text & Range Value Actions ---
     SetText {
@@ -238,6 +248,10 @@ const fn default_click_count() -> u8 {
     1
 }
 
+const fn default_max_scroll_pages() -> u32 {
+    DEFAULT_MAX_SCROLL_PAGES
+}
+
 impl Action {
     /// Returns a short canonical verb tag used in rate-limiting, loop detection,
     /// error diagnostics, and JSONL audit logs.
@@ -252,6 +266,7 @@ impl Action {
             Self::Expand { .. } => "Expand",
             Self::Collapse { .. } => "Collapse",
             Self::ScrollIntoView { .. } => "ScrollIntoView",
+            Self::RealizeItem { .. } => "RealizeItem",
             Self::SetText { .. } => "SetText",
             Self::AppendText { .. } => "AppendText",
             Self::ClearText { .. } => "ClearText",
@@ -285,6 +300,7 @@ impl Action {
             | Self::Expand { target }
             | Self::Collapse { target }
             | Self::ScrollIntoView { target }
+            | Self::RealizeItem { target }
             | Self::SetText { target, .. }
             | Self::AppendText { target, .. }
             | Self::ClearText { target }
@@ -308,7 +324,7 @@ impl Action {
 }
 
 /// Execution guard and dispatch flags controlling how an `Action` is validated
-/// and settled (SPEC §6.1, §6.2, §6.4).
+/// and settled (SPEC §6.1, §6.2, §6.4, §7.1.B).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionOptions {
     /// Expected `snapshot_id` when resolving ephemeral `@ref` targets (`None` skips strict guard).
@@ -326,6 +342,13 @@ pub struct ActionOptions {
     /// Automatically invoke `ScrollIntoView` if target carries `Capabilities::OFFSCREEN` (`default: true`).
     #[serde(default = "default_true")]
     pub auto_scroll_into_view: bool,
+    /// Perform bounded page-by-page `ScrollFind` inside `SCROLLABLE`/`VIRTUALIZED` containers
+    /// when a target selector is not yet realized in the current viewport (SPEC §7.1.B).
+    #[serde(default)]
+    pub scroll_to_find: bool,
+    /// Maximum viewport scroll pages attempted by `ScrollFind` (`default: 20`, SPEC §7.1.B).
+    #[serde(default = "default_max_scroll_pages")]
+    pub max_scroll_pages: u32,
     /// Restore prior mouse cursor position after hardware coordinate clicks (`default: false`).
     #[serde(default)]
     pub restore_cursor: bool,
@@ -345,6 +368,8 @@ impl Default for ActionOptions {
             semantic_only: false,
             allow_first_match: false,
             auto_scroll_into_view: true,
+            scroll_to_find: false,
+            max_scroll_pages: DEFAULT_MAX_SCROLL_PAGES,
             restore_cursor: false,
             key_delay_ms: 0,
             settle: SettlePolicy::default(),

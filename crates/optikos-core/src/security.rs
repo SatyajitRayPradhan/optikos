@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use regex::RegexSet;
@@ -19,6 +20,12 @@ use crate::role::Role;
 /// memory bombs from untrusted accessibility trees (SPEC §8.4.B).
 pub const MAX_NAME_BYTES: usize = 1_024;
 pub const MAX_VALUE_BYTES: usize = 8_192;
+
+/// Default pixel tolerance for the physical `(0, 0)` emergency corner kill-switch (SPEC §8.3.A).
+pub const DEFAULT_CORNER_ABORT_THRESHOLD_PX: i32 = 2;
+
+/// Default polling interval for `CornerAbortMonitor` background watcher threads (SPEC §8.3.A).
+pub const DEFAULT_CORNER_POLL_INTERVAL_MS: u64 = 25;
 
 /// Heap-allocated string buffer holding sensitive credential text destined for a
 /// `PASSWORD` field; overwrites its backing allocation with zeros via volatile
@@ -173,7 +180,12 @@ pub trait ConfirmationHook: Send + Sync {
     ) -> ConfirmationDecision;
 }
 
-/// Runtime rate-limiting, loop-detection, destructive-gating, and audit settings (SPEC §8.3).
+const fn default_corner_abort_threshold_px() -> i32 {
+    DEFAULT_CORNER_ABORT_THRESHOLD_PX
+}
+
+/// Runtime rate-limiting, loop-detection, destructive-gating, corner-abort,
+/// and audit settings (SPEC §8.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionGuardPolicy {
     /// Maximum actions permitted per second (`default: 20`).
@@ -186,6 +198,13 @@ pub struct ExecutionGuardPolicy {
     pub loop_window_ms: u64,
     /// Require `ConfirmationHook` approval on destructive labels/chords (`default: false`).
     pub require_confirmation_for_destructive: bool,
+    /// Abort execution immediately when the physical cursor enters the top-left `(0, 0)` corner
+    /// within `corner_abort_threshold_px` (`default: false`, SPEC §8.3.A).
+    #[serde(default)]
+    pub enable_corner_abort: bool,
+    /// Pixel tolerance around `(0, 0)` for the corner kill-switch (`default: 2`).
+    #[serde(default = "default_corner_abort_threshold_px")]
+    pub corner_abort_threshold_px: i32,
     /// Optional path for append-only JSONL audit trail logging (`default: None`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_log_path: Option<PathBuf>,
@@ -199,7 +218,78 @@ impl Default for ExecutionGuardPolicy {
             max_consecutive_identical_actions: 5,
             loop_window_ms: 3_000,
             require_confirmation_for_destructive: false,
+            enable_corner_abort: false,
+            corner_abort_threshold_px: DEFAULT_CORNER_ABORT_THRESHOLD_PX,
             audit_log_path: None,
+        }
+    }
+}
+
+/// Returns `true` when physical screen coordinates `(x, y)` lie inside the emergency
+/// top-left `(0, 0)` abort zone within `threshold_px` (SPEC §8.3.A).
+#[must_use]
+pub const fn is_in_corner_abort_zone(x: i32, y: i32, threshold_px: i32) -> bool {
+    let limit = if threshold_px < 0 { 0 } else { threshold_px };
+    x <= limit && y <= limit
+}
+
+/// Background cursor watcher that trips an `ExecutionGuard` kill-switch when the
+/// user slams the mouse pointer into the `(0, 0)` top-left corner (SPEC §8.3.A).
+///
+/// The OS driver supplies `poll_cursor` (e.g., `GetCursorPos` on Windows,
+/// `CGEventGetLocation` on macOS, or `XQueryPointer` on X11). Dropping the monitor
+/// stops and joins the background thread cleanly.
+#[derive(Debug)]
+pub struct CornerAbortMonitor {
+    stop_flag: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl CornerAbortMonitor {
+    /// Spawns a background polling thread that sets `abort_handle` to `true` as soon
+    /// as `poll_cursor()` reports coordinates inside the `(0, 0)` corner zone.
+    pub fn spawn<F>(
+        abort_handle: Arc<AtomicBool>,
+        threshold_px: i32,
+        poll_interval: Duration,
+        poll_cursor: F,
+    ) -> Self
+    where
+        F: Fn() -> Option<(i32, i32)> + Send + 'static,
+    {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flag);
+        let interval = poll_interval.max(Duration::from_millis(5));
+
+        let join = thread::Builder::new()
+            .name("optikos-corner-abort".to_owned())
+            .spawn(move || {
+                while !stop_clone.load(Ordering::Relaxed) {
+                    if let Some((x, y)) = poll_cursor() {
+                        if is_in_corner_abort_zone(x, y, threshold_px) {
+                            abort_handle.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                    thread::sleep(interval);
+                }
+            })
+            .ok();
+
+        Self { stop_flag, join }
+    }
+
+    /// Signals the watcher thread to stop without waiting.
+    pub fn signal_stop(&self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for CornerAbortMonitor {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -235,6 +325,12 @@ impl ExecutionGuard {
         Arc::clone(&self.aborted)
     }
 
+    /// Returns a read-only reference to the active `ExecutionGuardPolicy`.
+    #[must_use]
+    pub const fn policy(&self) -> &ExecutionGuardPolicy {
+        &self.policy
+    }
+
     /// Triggers the emergency kill-switch.
     pub fn trigger_abort(&self) {
         self.aborted.store(true, Ordering::SeqCst);
@@ -243,6 +339,37 @@ impl ExecutionGuard {
     /// Resets the emergency kill-switch flag.
     pub fn clear_abort(&self) {
         self.aborted.store(false, Ordering::SeqCst);
+    }
+
+    /// Synchronously checks a cursor position against the `(0, 0)` corner abort zone
+    /// when `policy.enable_corner_abort` is enabled (SPEC §8.3.A).
+    pub fn check_corner_position(&self, x: i32, y: i32) -> OptikosResult<()> {
+        if self.policy.enable_corner_abort
+            && is_in_corner_abort_zone(x, y, self.policy.corner_abort_threshold_px)
+        {
+            self.trigger_abort();
+            return Err(OptikosError::UserAborted {
+                reason: format!("cursor entered corner abort zone at ({x}, {y})"),
+            });
+        }
+        Ok(())
+    }
+
+    /// Spawns a `CornerAbortMonitor` bound to this guard's `abort_handle()` if
+    /// `policy.enable_corner_abort` is enabled.
+    pub fn spawn_corner_monitor<F>(&self, poll_cursor: F) -> Option<CornerAbortMonitor>
+    where
+        F: Fn() -> Option<(i32, i32)> + Send + 'static,
+    {
+        if !self.policy.enable_corner_abort {
+            return None;
+        }
+        Some(CornerAbortMonitor::spawn(
+            self.abort_handle(),
+            self.policy.corner_abort_threshold_px,
+            Duration::from_millis(DEFAULT_CORNER_POLL_INTERVAL_MS),
+            poll_cursor,
+        ))
     }
 
     /// Validates kill-switch state, token-bucket rate budget, and loop-breaker limits
@@ -567,5 +694,37 @@ mod tests {
             guard.check_and_record("Click", 0xabc),
             Err(OptikosError::ActionLoopDetected { .. })
         ));
+    }
+
+    #[test]
+    fn corner_abort_triggers_synchronously_and_via_monitor() {
+        let policy = ExecutionGuardPolicy {
+            enable_corner_abort: true,
+            corner_abort_threshold_px: 2,
+            ..ExecutionGuardPolicy::default()
+        };
+        let mut guard = ExecutionGuard::new(policy);
+
+        assert!(guard.check_corner_position(100, 100).is_ok());
+        assert!(matches!(
+            guard.check_corner_position(0, 1),
+            Err(OptikosError::UserAborted { .. })
+        ));
+        assert!(matches!(
+            guard.check_and_record("Click", 0x1),
+            Err(OptikosError::UserAborted { .. })
+        ));
+
+        guard.clear_abort();
+        let abort_flag = guard.abort_handle();
+        let monitor = CornerAbortMonitor::spawn(
+            abort_flag.clone(),
+            2,
+            Duration::from_millis(5),
+            || Some((0, 0)),
+        );
+        thread::sleep(Duration::from_millis(25));
+        assert!(abort_flag.load(Ordering::SeqCst));
+        drop(monitor);
     }
 }
