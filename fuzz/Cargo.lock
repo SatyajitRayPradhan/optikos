@@ -632,6 +632,7 @@ dependencies = [
 name = "optikos-fuzz"
 version = "0.0.0"
 dependencies = [
+ "crc32fast",
  "libfuzzer-sys",
  "optikos-core",
  "optikos-ffi",
