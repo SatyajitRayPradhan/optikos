@@ -722,8 +722,13 @@ fn dispatch_targeted_action(
 
             if let Some(b) = &resolved.bounds {
                 let _ = mouse_click_at(session, b.center(), MouseButton::Left, 1, false);
+                if let Some(obj) = live_obj {
+                    let _ = atspi_component_focus_or_scroll(obj, false);
+                }
+                std::thread::sleep(Duration::from_millis(50));
             } else if let Some(obj) = live_obj {
                 let _ = atspi_component_focus_or_scroll(obj, false);
+                std::thread::sleep(Duration::from_millis(50));
             }
 
             if *entry_mode == TextEntryMode::ClipboardPaste {

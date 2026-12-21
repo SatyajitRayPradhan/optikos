@@ -80,6 +80,7 @@ jobs:
             libxi-dev \
             libgl1-mesa-dev \
             xvfb \
+            openbox \
             dbus-x11 \
             at-spi2-core
 
@@ -114,6 +115,8 @@ jobs:
           OPTIKOS_DEBUG_ATSPI: "1"
         run: |
           xvfb-run -a dbus-run-session -- bash -c '
+            openbox &
+            sleep 0.5
             dbus-send --session --dest=org.a11y.Bus --type=method_call \
               /org/a11y/bus org.freedesktop.DBus.Properties.Set \
               string:org.a11y.Status string:IsEnabled variant:boolean:true || true
