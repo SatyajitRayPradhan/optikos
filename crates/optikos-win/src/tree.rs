@@ -17,13 +17,17 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationLegacyIAccessiblePattern, IUIAutomationTextPattern, TreeScope,
     TreeScope_Children, TreeScope_Element, UIA_AcceleratorKeyPropertyId,
     UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId,
-    UIA_ControlTypePropertyId, UIA_CONTROLTYPE_ID, UIA_ExpandCollapsePatternId,
+    UIA_ControlTypePropertyId, UIA_CONTROLTYPE_ID,
+    UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_ExpandCollapsePatternId,
     UIA_HasKeyboardFocusPropertyId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
     UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId,
     UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId,
-    UIA_RangeValuePatternId, UIA_RuntimeIdPropertyId, UIA_ScrollItemPatternId,
-    UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_TextPatternId, UIA_TogglePatternId,
-    UIA_ValuePatternId, UIA_VirtualizedItemPatternId,
+    UIA_RangeValueMaximumPropertyId, UIA_RangeValueMinimumPropertyId,
+    UIA_RangeValuePatternId, UIA_RangeValueSmallChangePropertyId, UIA_RangeValueValuePropertyId,
+    UIA_RuntimeIdPropertyId, UIA_ScrollItemPatternId, UIA_ScrollPatternId,
+    UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_TextPatternId,
+    UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ValueIsReadOnlyPropertyId,
+    UIA_ValuePatternId, UIA_ValueValuePropertyId, UIA_VirtualizedItemPatternId,
 };
 
 use crate::dpi::{rect_to_bounding_box, scale_factor_for_window};
@@ -129,6 +133,16 @@ pub fn build_tree_cache_request(
             UIA_HasKeyboardFocusPropertyId,
             UIA_IsPasswordPropertyId,
             UIA_RuntimeIdPropertyId,
+            // Pattern-backed properties required for Cached* calls in `uia_map.rs`
+            UIA_ToggleToggleStatePropertyId,
+            UIA_SelectionItemIsSelectedPropertyId,
+            UIA_ExpandCollapseExpandCollapseStatePropertyId,
+            UIA_ValueValuePropertyId,
+            UIA_ValueIsReadOnlyPropertyId,
+            UIA_RangeValueValuePropertyId,
+            UIA_RangeValueMinimumPropertyId,
+            UIA_RangeValueMaximumPropertyId,
+            UIA_RangeValueSmallChangePropertyId,
         ];
         for prop in props {
             let _ = req.AddProperty(prop);
