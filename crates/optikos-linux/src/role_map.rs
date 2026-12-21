@@ -4,257 +4,257 @@
 use optikos_core::capabilities::Capabilities;
 use optikos_core::role::Role;
 
-/// Maps an AT-SPI2 `AtspiRole` numeric discriminant (`u32`) to a canonical `Role`
-/// and any role-implied `Capabilities` flags (such as `PASSWORD` for `ROLE_PASSWORD_TEXT`
-/// or `SCROLLABLE` for `ROLE_SCROLL_PANE`).
+/// Maps an AT-SPI2 `AtspiRole` numeric discriminant (`u32`, aligned with `atspi-common v0.6.0`)
+/// to a canonical `Role` and any role-implied `Capabilities` flags (such as `PASSWORD` for
+/// `PasswordText` or `SCROLLABLE` for `ScrollPane`).
 #[must_use]
 pub const fn map_atspi_role(atspi_role: u32) -> (Role, Capabilities) {
     match atspi_role {
-        // 1: ROLE_ALERT
-        1 => (Role::Alert, Capabilities::empty()),
-        // 2: ROLE_ANIMATION
-        2 => (Role::Image, Capabilities::empty()),
-        // 3: ROLE_ARROW
-        3 => (Role::Button, Capabilities::CLICKABLE),
-        // 4: ROLE_CALENDAR
-        4 => (Role::Grid, Capabilities::empty()),
-        // 5: ROLE_CANVAS
-        5 => (Role::Canvas, Capabilities::empty()),
-        // 6: ROLE_CHECK_BOX
-        6 => (Role::CheckBox, Capabilities::TOGGLEABLE),
-        // 7: ROLE_CHECK_MENU_ITEM
-        7 => (
+        // 0: Invalid | 1: AcceleratorLabel
+        0 => (Role::Unknown, Capabilities::empty()),
+        1 => (Role::Label, Capabilities::empty()),
+        // 2: Alert
+        2 => (Role::Alert, Capabilities::empty()),
+        // 3: Animation
+        3 => (Role::Image, Capabilities::empty()),
+        // 4: Arrow
+        4 => (Role::Button, Capabilities::CLICKABLE),
+        // 5: Calendar
+        5 => (Role::Grid, Capabilities::empty()),
+        // 6: Canvas
+        6 => (Role::Canvas, Capabilities::empty()),
+        // 7: CheckBox
+        7 => (Role::CheckBox, Capabilities::TOGGLEABLE),
+        // 8: CheckMenuItem
+        8 => (
             Role::MenuItemCheckBox,
             Capabilities::CLICKABLE.union(Capabilities::TOGGLEABLE),
         ),
-        // 8: ROLE_COLOR_CHOOSER
-        8 => (Role::Dialog, Capabilities::empty()),
-        // 9: ROLE_COLUMN_HEADER
-        9 => (Role::ColumnHeader, Capabilities::empty()),
-        // 10: ROLE_COMBO_BOX
-        10 => (
+        // 9: ColorChooser
+        9 => (Role::Dialog, Capabilities::empty()),
+        // 10: ColumnHeader
+        10 => (Role::ColumnHeader, Capabilities::empty()),
+        // 11: ComboBox
+        11 => (
             Role::ComboBox,
             Capabilities::EXPANDABLE.union(Capabilities::SELECTABLE),
         ),
-        // 11: ROLE_DATE_EDITOR
-        11 => (Role::TextField, Capabilities::EDITABLE),
-        // 12: ROLE_DESKTOP_ICON
-        12 => (
+        // 12: DateEditor
+        12 => (Role::TextField, Capabilities::EDITABLE),
+        // 13: DesktopIcon
+        13 => (
             Role::Button,
             Capabilities::CLICKABLE.union(Capabilities::SELECTABLE),
         ),
-        // 13: ROLE_DESKTOP_FRAME
-        13 => (Role::Window, Capabilities::empty()),
-        // 14: ROLE_DIAL
-        14 => (Role::Slider, Capabilities::RANGE_VALUE),
-        // 15: ROLE_DIALOG
-        15 => (Role::Dialog, Capabilities::empty()),
-        // 16: ROLE_DIRECTORY_PANE
-        16 => (Role::Pane, Capabilities::empty()),
-        // 17: ROLE_DRAWING_AREA
-        17 => (Role::Canvas, Capabilities::empty()),
-        // 18: ROLE_FILE_CHOOSER
-        18 => (Role::Dialog, Capabilities::empty()),
-        // 19: ROLE_FILLER
-        19 => (Role::Group, Capabilities::empty()),
-        // 20: ROLE_FONT_CHOOSER
-        20 => (Role::Dialog, Capabilities::empty()),
-        // 21: ROLE_FRAME (top-level application window)
-        21 => (Role::Window, Capabilities::empty()),
-        // 22: ROLE_GLASS_PANE | 23: ROLE_HTML_CONTAINER
-        22 | 23 => (Role::Pane, Capabilities::empty()),
-        // 24: ROLE_ICON
-        24 => (Role::Image, Capabilities::empty()),
-        // 25: ROLE_IMAGE
-        25 => (Role::Image, Capabilities::empty()),
-        // 26: ROLE_INTERNAL_FRAME
-        26 => (Role::Pane, Capabilities::empty()),
-        // 27: ROLE_LABEL
-        27 => (Role::Label, Capabilities::empty()),
-        // 28: ROLE_LAYERED_PANE
+        // 14: DesktopFrame
+        14 => (Role::Window, Capabilities::empty()),
+        // 15: Dial
+        15 => (Role::Slider, Capabilities::RANGE_VALUE),
+        // 16: Dialog
+        16 => (Role::Dialog, Capabilities::empty()),
+        // 17: DirectoryPane
+        17 => (Role::Pane, Capabilities::empty()),
+        // 18: DrawingArea
+        18 => (Role::Canvas, Capabilities::empty()),
+        // 19: FileChooser
+        19 => (Role::Dialog, Capabilities::empty()),
+        // 20: Filler
+        20 => (Role::Group, Capabilities::empty()),
+        // 21: FocusTraversable
+        21 => (Role::Pane, Capabilities::empty()),
+        // 22: FontChooser
+        22 => (Role::Dialog, Capabilities::empty()),
+        // 23: Frame (top-level application window)
+        23 => (Role::Window, Capabilities::empty()),
+        // 24: GlassPane | 25: HTMLContainer
+        24 | 25 => (Role::Pane, Capabilities::empty()),
+        // 26: Icon
+        26 => (Role::Image, Capabilities::empty()),
+        // 27: Image
+        27 => (Role::Image, Capabilities::empty()),
+        // 28: InternalFrame
         28 => (Role::Pane, Capabilities::empty()),
-        // 29: ROLE_LIST
-        29 => (Role::List, Capabilities::empty()),
-        // 30: ROLE_LIST_ITEM
-        30 => (Role::ListItem, Capabilities::SELECTABLE),
-        // 31: ROLE_MENU
-        31 => (Role::Menu, Capabilities::empty()),
-        // 32: ROLE_MENU_BAR
-        32 => (Role::MenuBar, Capabilities::empty()),
-        // 33: ROLE_MENU_ITEM
-        33 => (Role::MenuItem, Capabilities::CLICKABLE),
-        // 34: ROLE_OPTION_PANE
-        34 => (Role::Dialog, Capabilities::empty()),
-        // 35: ROLE_PAGE_TAB
-        35 => (Role::Tab, Capabilities::SELECTABLE),
-        // 36: ROLE_PAGE_TAB_LIST
-        36 => (Role::TabList, Capabilities::empty()),
-        // 37: ROLE_PANEL
-        37 => (Role::Pane, Capabilities::empty()),
-        // 38: ROLE_PASSWORD_TEXT
-        38 => (
+        // 29: Label
+        29 => (Role::Label, Capabilities::empty()),
+        // 30: LayeredPane
+        30 => (Role::Pane, Capabilities::empty()),
+        // 31: List
+        31 => (Role::List, Capabilities::empty()),
+        // 32: ListItem
+        32 => (Role::ListItem, Capabilities::SELECTABLE),
+        // 33: Menu
+        33 => (Role::Menu, Capabilities::empty()),
+        // 34: MenuBar
+        34 => (Role::MenuBar, Capabilities::empty()),
+        // 35: MenuItem
+        35 => (Role::MenuItem, Capabilities::CLICKABLE),
+        // 36: OptionPane
+        36 => (Role::Dialog, Capabilities::empty()),
+        // 37: PageTab
+        37 => (Role::Tab, Capabilities::SELECTABLE),
+        // 38: PageTabList
+        38 => (Role::TabList, Capabilities::empty()),
+        // 39: Panel
+        39 => (Role::Pane, Capabilities::empty()),
+        // 40: PasswordText
+        40 => (
             Role::TextField,
             Capabilities::EDITABLE.union(Capabilities::PASSWORD),
         ),
-        // 39: ROLE_POPUP_MENU
-        39 => (Role::Menu, Capabilities::empty()),
-        // 40: ROLE_PROGRESS_BAR
-        40 => (Role::ProgressBar, Capabilities::RANGE_VALUE),
-        // 41: ROLE_PUSH_BUTTON
-        41 => (Role::Button, Capabilities::CLICKABLE),
-        // 42: ROLE_RADIO_BUTTON
-        42 => (
+        // 41: PopupMenu
+        41 => (Role::Menu, Capabilities::empty()),
+        // 42: ProgressBar
+        42 => (Role::ProgressBar, Capabilities::RANGE_VALUE),
+        // 43: PushButton
+        43 => (Role::Button, Capabilities::CLICKABLE),
+        // 44: RadioButton
+        44 => (
             Role::RadioButton,
             Capabilities::TOGGLEABLE.union(Capabilities::SELECTABLE),
         ),
-        // 43: ROLE_RADIO_MENU_ITEM
-        43 => (
+        // 45: RadioMenuItem
+        45 => (
             Role::MenuItemRadio,
             Capabilities::CLICKABLE.union(Capabilities::TOGGLEABLE),
         ),
-        // 44: ROLE_ROOT_PANE
-        44 => (Role::Pane, Capabilities::empty()),
-        // 45: ROLE_ROW_HEADER
-        45 => (Role::RowHeader, Capabilities::empty()),
-        // 46: ROLE_SCROLL_BAR
-        46 => (Role::ScrollBar, Capabilities::RANGE_VALUE),
-        // 47: ROLE_SCROLL_PANE
-        47 => (Role::ScrollArea, Capabilities::SCROLLABLE),
-        // 48: ROLE_SEPARATOR
-        48 => (Role::Separator, Capabilities::empty()),
-        // 49: ROLE_SLIDER
-        49 => (Role::Slider, Capabilities::RANGE_VALUE),
-        // 50: ROLE_SPLIT_PANE
-        50 => (Role::SplitPane, Capabilities::empty()),
-        // 51: ROLE_SPIN_BUTTON
-        51 => (
+        // 46: RootPane
+        46 => (Role::Pane, Capabilities::empty()),
+        // 47: RowHeader
+        47 => (Role::RowHeader, Capabilities::empty()),
+        // 48: ScrollBar
+        48 => (Role::ScrollBar, Capabilities::RANGE_VALUE),
+        // 49: ScrollPane
+        49 => (Role::ScrollArea, Capabilities::SCROLLABLE),
+        // 50: Separator
+        50 => (Role::Separator, Capabilities::empty()),
+        // 51: Slider
+        51 => (Role::Slider, Capabilities::RANGE_VALUE),
+        // 52: SpinButton
+        52 => (
             Role::SpinButton,
             Capabilities::EDITABLE.union(Capabilities::RANGE_VALUE),
         ),
-        // 52: ROLE_STATUSBAR
-        52 => (Role::StatusBar, Capabilities::empty()),
-        // 53: ROLE_TABLE
-        53 => (Role::Table, Capabilities::empty()),
-        // 54: ROLE_TABLE_CELL
-        54 => (Role::Cell, Capabilities::empty()),
-        // 55: ROLE_TABLE_COLUMN_HEADER
-        55 => (Role::ColumnHeader, Capabilities::empty()),
-        // 56: ROLE_TABLE_ROW_HEADER
-        56 => (Role::RowHeader, Capabilities::empty()),
-        // 57: ROLE_TEAROFF_MENU_ITEM
-        57 => (Role::MenuItem, Capabilities::CLICKABLE),
-        // 58: ROLE_TERMINAL
-        58 => (Role::TextArea, Capabilities::empty()),
-        // 59: ROLE_TEXT
-        59 => (Role::TextField, Capabilities::empty()),
-        // 60: ROLE_TOGGLE_BUTTON
-        60 => (
+        // 53: SplitPane
+        53 => (Role::SplitPane, Capabilities::empty()),
+        // 54: StatusBar
+        54 => (Role::StatusBar, Capabilities::empty()),
+        // 55: Table
+        55 => (Role::Table, Capabilities::empty()),
+        // 56: TableCell
+        56 => (Role::Cell, Capabilities::empty()),
+        // 57: TableColumnHeader
+        57 => (Role::ColumnHeader, Capabilities::empty()),
+        // 58: TableRowHeader
+        58 => (Role::RowHeader, Capabilities::empty()),
+        // 59: TearoffMenuItem
+        59 => (Role::MenuItem, Capabilities::CLICKABLE),
+        // 60: Terminal
+        60 => (Role::TextArea, Capabilities::empty()),
+        // 61: Text
+        61 => (Role::TextField, Capabilities::empty()),
+        // 62: ToggleButton
+        62 => (
             Role::ToggleButton,
             Capabilities::CLICKABLE.union(Capabilities::TOGGLEABLE),
         ),
-        // 61: ROLE_TOOL_BAR
-        61 => (Role::ToolBar, Capabilities::empty()),
-        // 62: ROLE_TOOL_TIP
-        62 => (Role::ToolTip, Capabilities::empty()),
-        // 63: ROLE_TREE
-        63 => (Role::Tree, Capabilities::empty()),
-        // 64: ROLE_TREE_TABLE
-        64 => (Role::Tree, Capabilities::empty()),
-        // 65: ROLE_UNKNOWN | 66: ROLE_VIEWPORT
-        65 => (Role::Unknown, Capabilities::empty()),
-        66 => (Role::ScrollArea, Capabilities::SCROLLABLE),
-        // 67: ROLE_WINDOW
-        67 => (Role::Window, Capabilities::empty()),
-        // 68: ROLE_EXTENDED
-        68 => (Role::Unknown, Capabilities::empty()),
-        // 69: ROLE_HEADER | 70: ROLE_FOOTER
-        69 | 70 => (Role::Region, Capabilities::empty()),
-        // 71: ROLE_PARAGRAPH
-        71 => (Role::Label, Capabilities::empty()),
-        // 72: ROLE_RULER
-        72 => (Role::Separator, Capabilities::empty()),
-        // 73: ROLE_APPLICATION | 74: ROLE_AUTOCOMPLETE
-        73 => (Role::Window, Capabilities::empty()),
-        74 => (Role::List, Capabilities::empty()),
-        // 75: ROLE_EDITBAR | 76: ROLE_EMBEDDED
-        75 => (Role::TextField, Capabilities::EDITABLE),
-        76 => (Role::Pane, Capabilities::empty()),
-        // 77: ROLE_ENTRY
+        // 63: ToolBar
+        63 => (Role::ToolBar, Capabilities::empty()),
+        // 64: ToolTip
+        64 => (Role::ToolTip, Capabilities::empty()),
+        // 65: Tree
+        65 => (Role::Tree, Capabilities::empty()),
+        // 66: TreeTable
+        66 => (Role::Tree, Capabilities::empty()),
+        // 67: Unknown | 68: Viewport
+        67 => (Role::Unknown, Capabilities::empty()),
+        68 => (Role::ScrollArea, Capabilities::SCROLLABLE),
+        // 69: Window
+        69 => (Role::Window, Capabilities::empty()),
+        // 70: Extended
+        70 => (Role::Unknown, Capabilities::empty()),
+        // 71: Header | 72: Footer
+        71 | 72 => (Role::Region, Capabilities::empty()),
+        // 73: Paragraph
+        73 => (Role::Label, Capabilities::empty()),
+        // 74: Ruler
+        74 => (Role::Separator, Capabilities::empty()),
+        // 75: Application | 76: Autocomplete
+        75 => (Role::Window, Capabilities::empty()),
+        76 => (Role::List, Capabilities::empty()),
+        // 77: Editbar | 78: Embedded
         77 => (Role::TextField, Capabilities::EDITABLE),
-        // 78: ROLE_CHART | 79: ROLE_CAPTION
-        78 => (Role::Image, Capabilities::empty()),
-        79 => (Role::Label, Capabilities::empty()),
-        // 80: ROLE_DOCUMENT_FRAME | 81: ROLE_DOCUMENT_WEB
-        80 | 81 => (Role::Document, Capabilities::empty()),
-        // 82: ROLE_HEADING
-        82 => (Role::Heading, Capabilities::empty()),
-        // 83: ROLE_PAGE
-        83 => (Role::Document, Capabilities::empty()),
-        // 84: ROLE_SECTION
-        84 => (Role::Region, Capabilities::empty()),
-        // 85: ROLE_REDUNDANT_OBJECT
-        85 => (Role::Unknown, Capabilities::empty()),
-        // 86: ROLE_FORM
-        86 => (Role::Region, Capabilities::empty()),
-        // 87: ROLE_LINK
-        87 => (Role::Link, Capabilities::CLICKABLE),
-        // 88: ROLE_INPUT_METHOD_WINDOW
-        88 => (Role::Dialog, Capabilities::empty()),
-        // 89: ROLE_TABLE_ROW
-        89 => (Role::Row, Capabilities::empty()),
-        // 90: ROLE_TREE_ITEM
-        90 => (Role::TreeItem, Capabilities::SELECTABLE),
-        // 91: ROLE_DOCUMENT_SPREADSHEET | 92: ROLE_DOCUMENT_PRESENTATION | 93: ROLE_DOCUMENT_TEXT | 94: ROLE_DOCUMENT_EMAIL
-        91..=94 => (Role::Document, Capabilities::empty()),
-        // 95: ROLE_COMMENT | 96: ROLE_LIST_BOX
-        95 => (Role::Region, Capabilities::empty()),
-        96 => (Role::List, Capabilities::empty()),
-        // 97: ROLE_GROUPING
-        97 => (Role::Group, Capabilities::empty()),
-        // 98: ROLE_IMAGE_MAP
-        98 => (Role::Image, Capabilities::empty()),
-        // 99: ROLE_NOTIFICATION
-        99 => (Role::Alert, Capabilities::empty()),
-        // 100: ROLE_INFO_BAR
-        100 => (Role::Banner, Capabilities::empty()),
-        // 101: ROLE_LEVEL_BAR
-        101 => (Role::ProgressBar, Capabilities::RANGE_VALUE),
-        // 102: ROLE_TITLE_BAR
-        102 => (Role::ToolBar, Capabilities::empty()),
-        // 103: ROLE_BLOCK_QUOTE | 104: ROLE_AUDIO | 105: ROLE_VIDEO
-        103 => (Role::Region, Capabilities::empty()),
-        104 | 105 => (Role::Unknown, Capabilities::empty()),
-        // 106: ROLE_DEFINITION | 107: ROLE_ARTICLE | 108: ROLE_LANDMARK
-        106..=108 => (Role::Region, Capabilities::empty()),
-        // 109: ROLE_LOG | 110: ROLE_MARQUEE
-        109 | 110 => (Role::Region, Capabilities::empty()),
-        // 111: ROLE_MATH
-        111 => (Role::Image, Capabilities::empty()),
-        // 112: ROLE_RATING
-        112 => (Role::Slider, Capabilities::RANGE_VALUE),
-        // 113: ROLE_TIMER
-        113 => (Role::StatusBar, Capabilities::empty()),
-        // 114: ROLE_STATIC
-        114 => (Role::Label, Capabilities::empty()),
-        // 115: ROLE_MATH_FRACTION | 116: ROLE_MATH_ROOT | 117: ROLE_SUBSCRIPT | 118: ROLE_SUPERSCRIPT
-        115..=118 => (Role::Label, Capabilities::empty()),
-        // 119: ROLE_DESCRIPTION_LIST
-        119 => (Role::List, Capabilities::empty()),
-        // 120: ROLE_DESCRIPTION_TERM | 121: ROLE_DESCRIPTION_VALUE
-        120 | 121 => (Role::ListItem, Capabilities::empty()),
-        // 122: ROLE_FOOTNOTE
-        122 => (Role::Region, Capabilities::empty()),
-        // 123: ROLE_CONTENT_DELETION | 124: ROLE_CONTENT_INSERTION | 125: ROLE_MARK | 126: ROLE_SUGGESTION
-        123..=126 => (Role::Label, Capabilities::empty()),
-        // 127: ROLE_PUSH_BUTTON_MENU
-        127 => (
+        78 => (Role::Pane, Capabilities::empty()),
+        // 79: Entry
+        79 => (Role::TextField, Capabilities::EDITABLE),
+        // 80: CHART | 81: Caption
+        80 => (Role::Image, Capabilities::empty()),
+        81 => (Role::Label, Capabilities::empty()),
+        // 82: DocumentFrame
+        82 => (Role::Document, Capabilities::empty()),
+        // 83: Heading
+        83 => (Role::Heading, Capabilities::empty()),
+        // 84: Page
+        84 => (Role::Document, Capabilities::empty()),
+        // 85: Section
+        85 => (Role::Region, Capabilities::empty()),
+        // 86: RedundantObject
+        86 => (Role::Unknown, Capabilities::empty()),
+        // 87: Form
+        87 => (Role::Region, Capabilities::empty()),
+        // 88: Link
+        88 => (Role::Link, Capabilities::CLICKABLE),
+        // 89: InputMethodWindow
+        89 => (Role::Dialog, Capabilities::empty()),
+        // 90: TableRow
+        90 => (Role::Row, Capabilities::empty()),
+        // 91: TreeItem
+        91 => (Role::TreeItem, Capabilities::SELECTABLE),
+        // 92: DocumentSpreadsheet | 93: DocumentPresentation | 94: DocumentText | 95: DocumentWeb | 96: DocumentEmail
+        92..=96 => (Role::Document, Capabilities::empty()),
+        // 97: Comment | 98: ListBox
+        97 => (Role::Region, Capabilities::empty()),
+        98 => (Role::List, Capabilities::empty()),
+        // 99: Grouping
+        99 => (Role::Group, Capabilities::empty()),
+        // 100: ImageMap
+        100 => (Role::Image, Capabilities::empty()),
+        // 101: Notification
+        101 => (Role::Alert, Capabilities::empty()),
+        // 102: InfoBar
+        102 => (Role::Banner, Capabilities::empty()),
+        // 103: LevelBar
+        103 => (Role::ProgressBar, Capabilities::RANGE_VALUE),
+        // 104: TitleBar
+        104 => (Role::ToolBar, Capabilities::empty()),
+        // 105: BlockQuote | 106: Audio | 107: Video
+        105 => (Role::Region, Capabilities::empty()),
+        106 | 107 => (Role::Unknown, Capabilities::empty()),
+        // 108: Definition | 109: Article | 110: Landmark
+        108..=110 => (Role::Region, Capabilities::empty()),
+        // 111: Log | 112: Marquee
+        111 | 112 => (Role::Region, Capabilities::empty()),
+        // 113: Math
+        113 => (Role::Image, Capabilities::empty()),
+        // 114: Rating
+        114 => (Role::Slider, Capabilities::RANGE_VALUE),
+        // 115: Timer
+        115 => (Role::StatusBar, Capabilities::empty()),
+        // 116: Static
+        116 => (Role::Label, Capabilities::empty()),
+        // 117: MathFraction | 118: MathRoot | 119: Subscript | 120: Superscript
+        117..=120 => (Role::Label, Capabilities::empty()),
+        // 121: DescriptionList
+        121 => (Role::List, Capabilities::empty()),
+        // 122: DescriptionTerm | 123: DescriptionValue
+        122 | 123 => (Role::ListItem, Capabilities::empty()),
+        // 124: Footnote
+        124 => (Role::Region, Capabilities::empty()),
+        // 125: ContentDeletion | 126: ContentInsertion | 127: Mark | 128: Suggestion
+        125..=128 => (Role::Label, Capabilities::empty()),
+        // 129: PushButtonMenu
+        129 => (
             Role::SplitButton,
             Capabilities::CLICKABLE.union(Capabilities::EXPANDABLE),
-        ),
-        // 128: ROLE_SWITCH
-        128 => (
-            Role::Switch,
-            Capabilities::CLICKABLE.union(Capabilities::TOGGLEABLE),
         ),
         _ => (Role::Unknown, Capabilities::empty()),
     }
@@ -274,10 +274,10 @@ mod atspi_state {
     pub const MANAGES_DESCENDANTS: u32 = 16;
     pub const MODAL: u32 = 17;
     pub const MULTI_LINE: u32 = 18;
-    pub const SENSITIVE: u32 = 24;
-    pub const SHOWING: u32 = 25;
     pub const SELECTABLE: u32 = 22;
     pub const SELECTED: u32 = 23;
+    pub const SENSITIVE: u32 = 24;
+    pub const SHOWING: u32 = 25;
     pub const VISIBLE: u32 = 29;
     pub const READ_ONLY: u32 = 41;
 }
@@ -377,45 +377,45 @@ pub fn capabilities_from_interfaces(interfaces: &[String]) -> Capabilities {
 #[must_use]
 pub fn atspi_role_name(atspi_role: u32) -> String {
     match atspi_role {
-        1 => "ROLE_ALERT".into(),
-        6 => "ROLE_CHECK_BOX".into(),
-        10 => "ROLE_COMBO_BOX".into(),
-        15 => "ROLE_DIALOG".into(),
-        21 => "ROLE_FRAME".into(),
-        27 => "ROLE_LABEL".into(),
-        29 => "ROLE_LIST".into(),
-        30 => "ROLE_LIST_ITEM".into(),
-        31 => "ROLE_MENU".into(),
-        32 => "ROLE_MENU_BAR".into(),
-        33 => "ROLE_MENU_ITEM".into(),
-        35 => "ROLE_PAGE_TAB".into(),
-        36 => "ROLE_PAGE_TAB_LIST".into(),
-        37 => "ROLE_PANEL".into(),
-        38 => "ROLE_PASSWORD_TEXT".into(),
-        40 => "ROLE_PROGRESS_BAR".into(),
-        41 => "ROLE_PUSH_BUTTON".into(),
-        42 => "ROLE_RADIO_BUTTON".into(),
-        46 => "ROLE_SCROLL_BAR".into(),
-        47 => "ROLE_SCROLL_PANE".into(),
-        49 => "ROLE_SLIDER".into(),
-        51 => "ROLE_SPIN_BUTTON".into(),
-        52 => "ROLE_STATUSBAR".into(),
-        53 => "ROLE_TABLE".into(),
-        54 => "ROLE_TABLE_CELL".into(),
-        59 => "ROLE_TEXT".into(),
-        60 => "ROLE_TOGGLE_BUTTON".into(),
-        61 => "ROLE_TOOL_BAR".into(),
-        63 => "ROLE_TREE".into(),
-        67 => "ROLE_WINDOW".into(),
-        73 => "ROLE_APPLICATION".into(),
-        77 => "ROLE_ENTRY".into(),
-        80 => "ROLE_DOCUMENT_FRAME".into(),
-        81 => "ROLE_DOCUMENT_WEB".into(),
-        82 => "ROLE_HEADING".into(),
-        87 => "ROLE_LINK".into(),
-        89 => "ROLE_TABLE_ROW".into(),
-        90 => "ROLE_TREE_ITEM".into(),
-        128 => "ROLE_SWITCH".into(),
+        2 => "ROLE_ALERT".into(),
+        7 => "ROLE_CHECK_BOX".into(),
+        11 => "ROLE_COMBO_BOX".into(),
+        16 => "ROLE_DIALOG".into(),
+        23 => "ROLE_FRAME".into(),
+        29 => "ROLE_LABEL".into(),
+        31 => "ROLE_LIST".into(),
+        32 => "ROLE_LIST_ITEM".into(),
+        33 => "ROLE_MENU".into(),
+        34 => "ROLE_MENU_BAR".into(),
+        35 => "ROLE_MENU_ITEM".into(),
+        37 => "ROLE_PAGE_TAB".into(),
+        38 => "ROLE_PAGE_TAB_LIST".into(),
+        39 => "ROLE_PANEL".into(),
+        40 => "ROLE_PASSWORD_TEXT".into(),
+        42 => "ROLE_PROGRESS_BAR".into(),
+        43 => "ROLE_PUSH_BUTTON".into(),
+        44 => "ROLE_RADIO_BUTTON".into(),
+        48 => "ROLE_SCROLL_BAR".into(),
+        49 => "ROLE_SCROLL_PANE".into(),
+        51 => "ROLE_SLIDER".into(),
+        52 => "ROLE_SPIN_BUTTON".into(),
+        54 => "ROLE_STATUSBAR".into(),
+        55 => "ROLE_TABLE".into(),
+        56 => "ROLE_TABLE_CELL".into(),
+        61 => "ROLE_TEXT".into(),
+        62 => "ROLE_TOGGLE_BUTTON".into(),
+        63 => "ROLE_TOOL_BAR".into(),
+        65 => "ROLE_TREE".into(),
+        69 => "ROLE_WINDOW".into(),
+        75 => "ROLE_APPLICATION".into(),
+        79 => "ROLE_ENTRY".into(),
+        82 => "ROLE_DOCUMENT_FRAME".into(),
+        83 => "ROLE_HEADING".into(),
+        88 => "ROLE_LINK".into(),
+        90 => "ROLE_TABLE_ROW".into(),
+        91 => "ROLE_TREE_ITEM".into(),
+        95 => "ROLE_DOCUMENT_WEB".into(),
+        129 => "ROLE_PUSH_BUTTON_MENU".into(),
         other => format!("ATSPI_ROLE_{other}"),
     }
 }
@@ -434,16 +434,16 @@ mod tests {
 
     #[test]
     fn maps_roles_and_password_capability() {
-        let (btn_role, btn_caps) = map_atspi_role(41);
+        let (btn_role, btn_caps) = map_atspi_role(43);
         assert_eq!(btn_role, Role::Button);
         assert!(btn_caps.contains(Capabilities::CLICKABLE));
 
-        let (pwd_role, pwd_caps) = map_atspi_role(38);
+        let (pwd_role, pwd_caps) = map_atspi_role(40);
         assert_eq!(pwd_role, Role::TextField);
         assert!(pwd_caps.contains(Capabilities::EDITABLE));
         assert!(pwd_caps.contains(Capabilities::PASSWORD));
 
-        let (doc_role, _) = map_atspi_role(81);
+        let (doc_role, _) = map_atspi_role(95);
         assert_eq!(doc_role, Role::Document);
     }
 
