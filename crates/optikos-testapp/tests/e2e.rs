@@ -70,7 +70,13 @@ fn dump_desktop_diagnostics(cli: &PathBuf) -> String {
     }
 }
 
-fn wait_for_snapshot<F>(cli: &PathBuf, timeout: Duration, label: &str, predicate: F) -> String
+fn wait_for_snapshot<F>(
+    cli: &PathBuf,
+    child: &mut Child,
+    timeout: Duration,
+    label: &str,
+    predicate: F,
+) -> String
 where
     F: Fn(&str) -> bool,
 {
@@ -79,6 +85,11 @@ where
     let mut last_stderr = String::new();
 
     while Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            panic!(
+                "optikos-testapp exited early with {status} while waiting for: {label}\n--- last stdout ---\n{last_stdout}\n--- last stderr ---\n{last_stderr}"
+            );
+        }
         match snapshot_dsl(cli) {
             Ok((stdout, stderr)) => {
                 if predicate(&stdout) {
@@ -158,11 +169,12 @@ fn e2e_fixture_full() {
         .stderr(Stdio::inherit())
         .spawn()
         .expect("failed to launch optikos-testapp");
-    let _guard = ChildGuard(child);
+    let mut guard = ChildGuard(child);
 
     // 2. Wait for initial fixture tree
     let initial = wait_for_snapshot(
         &cli,
+        &mut guard.0,
         Duration::from_secs(10),
         "initial Optikos TestApp tree",
         |s| {
@@ -188,6 +200,7 @@ fn e2e_fixture_full() {
     run_act(&cli, &["set-text", username_ref, "satyajit"]);
     wait_for_snapshot(
         &cli,
+        &mut guard.0,
         Duration::from_secs(5),
         "Username field updated to 'satyajit'",
         |s| s.contains("satyajit"),
@@ -197,6 +210,7 @@ fn e2e_fixture_full() {
     run_act(&cli, &["set-text", password_ref, "SuperSecret123!"]);
     let after_pw = wait_for_snapshot(
         &cli,
+        &mut guard.0,
         Duration::from_secs(5),
         "post-password snapshot readable",
         |s| s.contains("Optikos E2E Fixture"),
@@ -227,12 +241,12 @@ fn e2e_fixture_full() {
 
     // 6. Click "Increment" twice via --hardware and verify Clicks: 1 -> Clicks: 2
     run_act(&cli, &["click", "name=\"Increment\"", "--hardware"]);
-    wait_for_snapshot(&cli, Duration::from_secs(5), "Clicks: 1", |s| {
+    wait_for_snapshot(&cli, &mut guard.0, Duration::from_secs(5), "Clicks: 1", |s| {
         s.contains("Clicks: 1")
     });
 
     run_act(&cli, &["click", "name=\"Increment\"", "--hardware"]);
-    wait_for_snapshot(&cli, Duration::from_secs(5), "Clicks: 2", |s| {
+    wait_for_snapshot(&cli, &mut guard.0, Duration::from_secs(5), "Clicks: 2", |s| {
         s.contains("Clicks: 2")
     });
 }
