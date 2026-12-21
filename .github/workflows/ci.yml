@@ -99,7 +99,6 @@ jobs:
           $url = "https://github.com/pal1000/mesa-dist-win/releases/download/24.3.2/mesa3d-24.3.2-release-msvc.7z"
           Invoke-WebRequest -Uri $url -OutFile mesa.7z
           7z e mesa.7z x64/opengl32.dll -otarget/debug/ -y
-          Copy-Item target/debug/opengl32.dll target/debug/deps/opengl32.dll -Force
           Remove-Item mesa.7z
 
       - name: Run E2E fixture test (Windows)
@@ -111,6 +110,7 @@ jobs:
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
           GTK_MODULES: "gail:atk-bridge"
+          ACCESSKIT_UNIX_FORCE_ENABLE: "1"
         run: |
           xvfb-run -a dbus-run-session -- bash -c '
             dbus-send --session --dest=org.a11y.Bus --type=method_call \
