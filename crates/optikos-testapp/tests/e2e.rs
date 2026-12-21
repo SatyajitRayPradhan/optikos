@@ -3,6 +3,11 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+const SNAPSHOT_SCOPE: &str = "app:optikos-testapp";
+#[cfg(not(target_os = "linux"))]
+const SNAPSHOT_SCOPE: &str = "title:Optikos TestApp";
+
 struct ChildGuard(Child);
 
 impl Drop for ChildGuard {
@@ -36,7 +41,7 @@ fn snapshot_dsl(cli: &PathBuf) -> Result<(String, String), String> {
         .args([
             "snapshot",
             "--scope",
-            "title:Optikos TestApp",
+            SNAPSHOT_SCOPE,
             "--format",
             "dsl",
             "--include-hashes",
@@ -132,8 +137,9 @@ fn run_act(cli: &PathBuf, args: &[&str]) -> String {
     stdout
 }
 
-/// Extract `#<hex>` stable hash tokens for lines whose role matches `role_token` (e.g., "TextArea").
-fn find_refs_by_role(dsl: &str, role_token: &str) -> Vec<String> {
+/// Extract `#<hex>` stable hash tokens for lines whose role matches any token in `role_tokens`
+/// (e.g., `&["TextArea", "TextField"]`).
+fn find_refs_by_roles(dsl: &str, role_tokens: &[&str]) -> Vec<String> {
     dsl.lines()
         .filter_map(|line| {
             let trimmed = line.trim();
@@ -143,7 +149,7 @@ fn find_refs_by_role(dsl: &str, role_token: &str) -> Vec<String> {
             let mut parts = trimmed.split_whitespace();
             let _node_ref = parts.next()?;
             let role = parts.next()?;
-            if role != role_token {
+            if !role_tokens.contains(&role) {
                 return None;
             }
             parts.find(|tok| tok.starts_with('#')).map(|h| h.to_string())
@@ -187,14 +193,14 @@ fn e2e_fixture_full() {
         },
     );
 
-    let text_areas = find_refs_by_role(&initial, "TextArea");
+    let text_inputs = find_refs_by_roles(&initial, &["TextArea", "TextField"]);
     assert_eq!(
-        text_areas.len(),
+        text_inputs.len(),
         2,
-        "Expected 2 TextArea nodes (Username, Password), got {text_areas:?}\n{initial}"
+        "Expected 2 text input nodes (Username, Password), got {text_inputs:?}\n{initial}"
     );
-    let username_ref = &text_areas[0];
-    let password_ref = &text_areas[1];
+    let username_ref = &text_inputs[0];
+    let password_ref = &text_inputs[1];
 
     // 3. Set Username and verify it appears in the tree
     run_act(&cli, &["set-text", username_ref, "satyajit"]);
@@ -223,13 +229,7 @@ fn e2e_fixture_full() {
     // 5. Toggle "Remember me" checkbox on and verify state change
     run_act(&cli, &["toggle", "name=\"Remember me\"", "--state", "on"]);
     let after_toggle_json = Command::new(&cli)
-        .args([
-            "snapshot",
-            "--scope",
-            "title:Optikos TestApp",
-            "--format",
-            "json",
-        ])
+        .args(["snapshot", "--scope", SNAPSHOT_SCOPE, "--format", "json"])
         .output()
         .expect("failed to run json snapshot");
     let after_toggle_str = String::from_utf8_lossy(&after_toggle_json.stdout);

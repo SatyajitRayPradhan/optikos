@@ -859,7 +859,7 @@ mod tests {
     #[test]
     fn linux_driver_platform_metadata_and_redaction_sentinel() {
         assert_eq!(REDACTED_VALUE, "[REDACTED]");
-        let (role, caps) = role_map::map_atspi_role(38);
+        let (role, caps) = role_map::map_atspi_role(40);
         assert_eq!(role, Role::TextField);
         assert!(caps.contains(Capabilities::PASSWORD));
     }
