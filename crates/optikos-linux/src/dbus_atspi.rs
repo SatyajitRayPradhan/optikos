@@ -558,6 +558,7 @@ mod linux_impl {
     ) -> OptikosResult<AtspiCaptureBatch> {
         let start = Instant::now();
         let deadline = start + Duration::from_millis(options.timeout_ms);
+        let debug_atspi = std::env::var_os("OPTIKOS_DEBUG_ATSPI").is_some();
 
         let addr = resolve_atspi_bus_address()
             .map_err(|msg| OptikosError::AccessibilityPermissionDenied { guidance: msg })?;
@@ -565,6 +566,10 @@ mod linux_impl {
         enable_session_a11y_flags();
 
         let apps = fetch_children(&conn, REGISTRY_DEST, ROOT_PATH)?;
+        if debug_atspi {
+            eprintln!("[optikos-linux] AT-SPI root apps count = {}", apps.len());
+        }
+
         let mut batch = AtspiCaptureBatch::default();
         let mut visited: HashSet<(String, String)> = HashSet::new();
         let mut z_order: u32 = 0;
@@ -578,6 +583,13 @@ mod linux_impl {
             let pid = fetch_pid(&conn, &app.bus_name);
             let process_name = resolve_process_name(pid);
 
+            if debug_atspi {
+                eprintln!(
+                    "[optikos-linux] app bus={} path={} pid={} proc={}",
+                    app.bus_name, app.object_path, pid, process_name
+                );
+            }
+
             if let CaptureScope::ProcessId(target_pid) = scope {
                 if pid != *target_pid {
                     continue;
@@ -588,8 +600,24 @@ mod linux_impl {
 
             let top_windows = match fetch_children(&conn, &app.bus_name, &app.object_path) {
                 Ok(w) => w,
-                Err(_) => continue,
+                Err(err) => {
+                    if debug_atspi {
+                        eprintln!(
+                            "[optikos-linux] failed to fetch windows for {}: {err}",
+                            app.bus_name
+                        );
+                    }
+                    continue;
+                }
             };
+
+            if debug_atspi {
+                eprintln!(
+                    "[optikos-linux] app {} top_windows count = {}",
+                    process_name,
+                    top_windows.len()
+                );
+            }
 
             for win_ref in top_windows {
                 if Instant::now() >= deadline || batch.raw_nodes_visited >= options.max_nodes {
@@ -634,6 +662,13 @@ mod linux_impl {
                 let win_caps = map_atspi_states(&win_states, &mut dummy_role);
                 let is_focused = win_caps.contains(Capabilities::FOCUSED);
                 let is_offscreen = win_caps.contains(Capabilities::OFFSCREEN);
+
+                if debug_atspi {
+                    eprintln!(
+                        "[optikos-linux] win path={} title={:?} states={:?} focused={} offscreen={}",
+                        win_ref.object_path, title, win_states, is_focused, is_offscreen
+                    );
+                }
 
                 if !options.include_hidden_windows && is_offscreen {
                     continue;

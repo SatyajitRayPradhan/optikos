@@ -343,7 +343,8 @@ pub fn map_atspi_states(states: &[u32], role: &mut Role) -> Capabilities {
 
     // Offscreen when neither VISIBLE nor SHOWING is present in the state set.
     if !states.is_empty()
-        && (!has_state(states, atspi_state::VISIBLE) || !has_state(states, atspi_state::SHOWING))
+        && !has_state(states, atspi_state::VISIBLE)
+        && !has_state(states, atspi_state::SHOWING)
     {
         caps.insert(Capabilities::OFFSCREEN);
     }
