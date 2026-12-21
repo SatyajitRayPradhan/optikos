@@ -720,10 +720,10 @@ fn dispatch_targeted_action(
                 }
             }
 
-            if let Some(obj) = live_obj {
-                let _ = atspi_component_focus_or_scroll(obj, false);
-            } else if let Some(b) = &resolved.bounds {
+            if let Some(b) = &resolved.bounds {
                 let _ = mouse_click_at(session, b.center(), MouseButton::Left, 1, false);
+            } else if let Some(obj) = live_obj {
+                let _ = atspi_component_focus_or_scroll(obj, false);
             }
 
             if *entry_mode == TextEntryMode::ClipboardPaste {
