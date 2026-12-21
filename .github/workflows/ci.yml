@@ -111,8 +111,15 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: "1"
           GTK_MODULES: "gail:atk-bridge"
         run: |
-          xvfb-run -a dbus-run-session -- \
+          xvfb-run -a dbus-run-session -- bash -c '
+            dbus-send --session --dest=org.a11y.Bus --type=method_call \
+              /org/a11y/bus org.freedesktop.DBus.Properties.Set \
+              string:org.a11y.Status string:IsEnabled variant:boolean:true || true
+            dbus-send --session --dest=org.a11y.Bus --type=method_call \
+              /org/a11y/bus org.freedesktop.DBus.Properties.Set \
+              string:org.a11y.Status string:ScreenReaderEnabled variant:boolean:true || true
             cargo test -p optikos-testapp --test e2e -- --ignored --nocapture
+          '
 
   fuzz:
     name: Fuzz Smoke Run (ubuntu-latest)

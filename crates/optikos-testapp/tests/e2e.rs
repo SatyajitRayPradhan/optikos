@@ -52,6 +52,24 @@ fn snapshot_dsl(cli: &PathBuf) -> Result<(String, String), String> {
         Err(format!("stdout:\n{stdout}\nstderr:\n{stderr}"))
     }
 }
+
+fn dump_desktop_diagnostics(cli: &PathBuf) -> String {
+    match Command::new(cli)
+        .args(["snapshot", "--scope", "desktop", "--format", "dsl"])
+        .output()
+    {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            format!(
+                "exit={}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                out.status
+            )
+        }
+        Err(err) => format!("failed to run desktop diagnostic snapshot: {err}"),
+    }
+}
+
 fn wait_for_snapshot<F>(cli: &PathBuf, timeout: Duration, label: &str, predicate: F) -> String
 where
     F: Fn(&str) -> bool,
@@ -76,8 +94,9 @@ where
         thread::sleep(Duration::from_millis(150));
     }
 
+    let desktop_diag = dump_desktop_diagnostics(cli);
     panic!(
-        "Timed out waiting for: {label}\n--- last stdout ---\n{last_stdout}\n--- last stderr ---\n{last_stderr}"
+        "Timed out waiting for: {label}\n--- last stdout ---\n{last_stdout}\n--- last stderr ---\n{last_stderr}\n--- desktop diagnostics ---\n{desktop_diag}"
     );
 }
 
@@ -102,7 +121,6 @@ fn run_act(cli: &PathBuf, args: &[&str]) -> String {
     stdout
 }
 
-/// Extract `@N` ref tokens for lines containing `role_token` (e.g., "TextArea").
 /// Extract `#<hex>` stable hash tokens for lines whose role matches `role_token` (e.g., "TextArea").
 fn find_refs_by_role(dsl: &str, role_token: &str) -> Vec<String> {
     dsl.lines()
@@ -121,6 +139,7 @@ fn find_refs_by_role(dsl: &str, role_token: &str) -> Vec<String> {
         })
         .collect()
 }
+
 #[test]
 #[ignore = "requires a desktop session (or xvfb + dbus on Linux)"]
 fn e2e_fixture_full() {
