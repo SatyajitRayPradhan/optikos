@@ -24,3 +24,17 @@ rustc-ice-*.txt
 #.idea/
 
 .idea/
+
+# Bindings — Python
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+bindings/python/.venv/
+
+# Bindings — Node.js / TypeScript
+bindings/node/node_modules/
+bindings/node/dist/
+
+# Bindings — JVM / Gradle
+bindings/jvm/.gradle/
+bindings/jvm/build/
