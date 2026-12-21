@@ -341,7 +341,7 @@ mod linux_impl {
         let session = Connection::session()
             .map_err(|e| format!("failed to connect to D-Bus session bus: {e}"))?;
         let proxy = Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus")
-            .map_err(|e| format!("failed to create org.a11y.Bus proxy: {e}"))?;
+            .map_err(|e| format!("failed to create org.a1y.Bus proxy: {e}"))?;
         let addr: String = proxy.call("GetAddress", &()).map_err(|e| {
             format!("org.a11y.Bus.GetAddress failed (is at-spi2-bus-launcher running?): {e}")
         })?;
@@ -528,6 +528,11 @@ mod linux_impl {
         {
             if let Ok(text_proxy) = Proxy::new(conn, bus_name, path, IFACE_TEXT) {
                 let char_count = text_proxy.get_property::<i32>("CharacterCount").unwrap_or(0);
+                if std::env::var_os("OPTIKOS_DEBUG_ATSPI").is_some() {
+                    eprintln!(
+                        "[optikos-linux] text node {path} role={role:?} char_count={char_count}"
+                    );
+                }
                 if char_count > 0 {
                     let bounded = char_count.min(8_192);
                     if let Ok(txt) = text_proxy.call::<_, _, String>("GetText", &(0i32, bounded))
@@ -977,11 +982,39 @@ mod linux_impl {
                     }
                     return Ok(true);
                 }
-                other => {
+                Err(err) => {
+                    let msg = err.to_string();
+                    if msg.contains("UnknownInterface") {
+                        if debug_atspi {
+                            eprintln!(
+                                "[optikos-linux] EditableText not implemented on {}; falling back to hardware input",
+                                obj.object_path
+                            );
+                        }
+                        return Ok(false);
+                    }
                     if debug_atspi {
                         eprintln!(
-                            "[optikos-linux] SetTextContents on {} returned {:?}; trying DeleteText+InsertText",
-                            obj.object_path, other
+                            "[optikos-linux] SetTextContents on {} failed ({msg}); trying DeleteText+InsertText",
+                            obj.object_path
+                        );
+                    }
+                    if char_count > 0 {
+                        let _ = proxy.call::<_, _, bool>("DeleteText", &(0i32, char_count));
+                    }
+                    let ok = proxy
+                        .call::<_, _, bool>("InsertText", &(0i32, text, len))
+                        .unwrap_or(false);
+                    if debug_atspi {
+                        eprintln!("[optikos-linux] InsertText on {} returned {}", obj.object_path, ok);
+                    }
+                    return Ok(ok);
+                }
+                Ok(false) => {
+                    if debug_atspi {
+                        eprintln!(
+                            "[optikos-linux] SetTextContents on {} returned false; trying DeleteText+InsertText",
+                            obj.object_path
                         );
                     }
                     if char_count > 0 {

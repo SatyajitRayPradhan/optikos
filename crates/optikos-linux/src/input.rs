@@ -185,16 +185,19 @@ pub fn type_unicode_text(
     ensure_x11_session(session, "UnicodeKeystrokes")?;
     #[cfg(target_os = "linux")]
     {
+        let (conn, _) = x11rb::connect(None)
+            .map_err(|e| OptikosError::Driver(format!("X11 connect failed: {e}")))?;
+
         if clear_first {
-            x11_send_key_combo(ModifierMask::CTRL, &KeyCode::Char('a'))?;
-            x11_send_key_combo(ModifierMask::empty(), &KeyCode::Backspace)?;
+            x11_send_key_combo_on(&conn, ModifierMask::CTRL, &KeyCode::Char('a'))?;
+            x11_send_key_combo_on(&conn, ModifierMask::empty(), &KeyCode::Backspace)?;
         }
-        let delay = std::time::Duration::from_millis(key_delay_ms.min(100));
+        let delay = std::time::Duration::from_millis(key_delay_ms.clamp(5, 100));
         for ch in text.chars() {
             if ch == '\n' {
-                x11_send_key_combo(ModifierMask::empty(), &KeyCode::Enter)?;
+                x11_send_key_combo_on(&conn, ModifierMask::empty(), &KeyCode::Enter)?;
             } else if ch == '\t' {
-                x11_send_key_combo(ModifierMask::empty(), &KeyCode::Tab)?;
+                x11_send_key_combo_on(&conn, ModifierMask::empty(), &KeyCode::Tab)?;
             } else {
                 let needs_shift = ch.is_ascii_uppercase() || is_shifted_ascii_symbol(ch);
                 let mods = if needs_shift {
@@ -202,11 +205,9 @@ pub fn type_unicode_text(
                 } else {
                     ModifierMask::empty()
                 };
-                x11_send_key_combo(mods, &KeyCode::Char(ch))?;
+                x11_send_key_combo_on(&conn, mods, &KeyCode::Char(ch))?;
             }
-            if !delay.is_zero() {
-                std::thread::sleep(delay);
-            }
+            std::thread::sleep(delay);
         }
         return Ok(());
     }
@@ -604,13 +605,21 @@ fn x11_send_single_key(key: &KeyCode, pressed: bool) -> OptikosResult<()> {
 
 #[cfg(target_os = "linux")]
 fn x11_send_key_combo(modifiers: ModifierMask, key: &KeyCode) -> OptikosResult<()> {
-    use x11rb::connection::Connection;
+    let (conn, _) = x11rb::connect(None)
+        .map_err(|e| OptikosError::Driver(format!("X11 connect failed: {e}")))?;
+    x11_send_key_combo_on(&conn, modifiers, key)
+}
+
+#[cfg(target_os = "linux")]
+fn x11_send_key_combo_on(
+    conn: &impl x11rb::connection::Connection,
+    modifiers: ModifierMask,
+    key: &KeyCode,
+) -> OptikosResult<()> {
     use x11rb::protocol::xtest::ConnectionExt as XtestExt;
 
     let main_code = keycode_to_x11(key)
         .ok_or_else(|| OptikosError::InvalidArgument(format!("unsupported X11 key: {key:?}")))?;
-    let (conn, _) = x11rb::connect(None)
-        .map_err(|e| OptikosError::Driver(format!("X11 connect failed: {e}")))?;
 
     let mut mod_codes = Vec::with_capacity(4);
     if modifiers.contains(ModifierMask::CTRL) {
@@ -632,6 +641,9 @@ fn x11_send_key_combo(modifiers: ModifierMask, key: &KeyCode) -> OptikosResult<(
     }
     conn.xtest_fake_input(2, main_code, 0, x11rb::NONE, 0, 0, 0)
         .map_err(|e| OptikosError::Driver(format!("XTEST key press failed: {e}")))?;
+    conn.flush()
+        .map_err(|e| OptikosError::Driver(format!("X11 flush failed: {e}")))?;
+    std::thread::sleep(std::time::Duration::from_millis(5));
     conn.xtest_fake_input(3, main_code, 0, x11rb::NONE, 0, 0, 0)
         .map_err(|e| OptikosError::Driver(format!("XTEST key release failed: {e}")))?;
     for &mc in mod_codes.iter().rev() {
