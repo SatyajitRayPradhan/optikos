@@ -80,12 +80,7 @@ pub fn mouse_click_at(
             None
         };
 
-        let rx = i16::try_from(point.x.clamp(i32::from(i16::MIN), i32::from(i16::MAX))).unwrap_or(0);
-        let ry = i16::try_from(point.y.clamp(i32::from(i16::MIN), i32::from(i16::MAX))).unwrap_or(0);
-        conn.xtest_fake_input(6, 0, 0, root, rx, ry, 0)
-            .map_err(|e| OptikosError::Driver(format!("XTEST motion failed: {e}")))?;
-        conn.flush()
-            .map_err(|e| OptikosError::Driver(format!("X11 flush failed: {e}")))?;
+        x11_motion_notify_on(&conn, root, point)?;
         std::thread::sleep(std::time::Duration::from_millis(15));
 
         let btn_code = x11_button_code(button);
@@ -104,12 +99,7 @@ pub fn mouse_click_at(
         }
 
         if let Some(prev_pt) = prior {
-            let prx =
-                i16::try_from(prev_pt.x.clamp(i32::from(i16::MIN), i32::from(i16::MAX))).unwrap_or(0);
-            let pry =
-                i16::try_from(prev_pt.y.clamp(i32::from(i16::MIN), i32::from(i16::MAX))).unwrap_or(0);
-            let _ = conn.xtest_fake_input(6, 0, 0, root, prx, pry, 0);
-            let _ = conn.flush();
+            let _ = x11_motion_notify_on(&conn, root, prev_pt);
         }
         return Ok(());
     }
@@ -129,10 +119,31 @@ pub fn drag_and_drop(
     ensure_x11_session(session, "DragAndDrop")?;
     #[cfg(target_os = "linux")]
     {
-        x11_motion_notify(source)?;
-        x11_button_event(1, true)?;
-        x11_motion_notify(destination)?;
-        x11_button_event(1, false)?;
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xtest::ConnectionExt as XtestExt;
+
+        let (conn, screen_num) = x11rb::connect(None)
+            .map_err(|e| OptikosError::Driver(format!("X11 connect failed: {e}")))?;
+        let root = conn
+            .setup()
+            .roots
+            .get(screen_num)
+            .ok_or_else(|| OptikosError::Driver("missing X11 root screen".into()))?
+            .root;
+
+        x11_motion_notify_on(&conn, root, source)?;
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        conn.xtest_fake_input(4, 1, 0, x11rb::NONE, 0, 0, 0)
+            .map_err(|e| OptikosError::Driver(format!("XTEST button press failed: {e}")))?;
+        conn.flush()
+            .map_err(|e| OptikosError::Driver(format!("X11 flush failed: {e}")))?;
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        x11_motion_notify_on(&conn, root, destination)?;
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        conn.xtest_fake_input(5, 1, 0, x11rb::NONE, 0, 0, 0)
+            .map_err(|e| OptikosError::Driver(format!("XTEST button release failed: {e}")))?;
+        conn.flush()
+            .map_err(|e| OptikosError::Driver(format!("X11 flush failed: {e}")))?;
         return Ok(());
     }
     #[cfg(not(target_os = "linux"))]
@@ -152,8 +163,21 @@ pub fn scroll_wheel(
     ensure_x11_session(session, "Scroll")?;
     #[cfg(target_os = "linux")]
     {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xtest::ConnectionExt as XtestExt;
+
+        let (conn, screen_num) = x11rb::connect(None)
+            .map_err(|e| OptikosError::Driver(format!("X11 connect failed: {e}")))?;
+        let root = conn
+            .setup()
+            .roots
+            .get(screen_num)
+            .ok_or_else(|| OptikosError::Driver("missing X11 root screen".into()))?
+            .root;
+
         if let Some(pt) = target_point {
-            x11_motion_notify(pt)?;
+            x11_motion_notify_on(&conn, root, pt)?;
+            std::thread::sleep(std::time::Duration::from_millis(15));
         }
         let btn_code = match direction {
             ScrollDirection::Up => 4,
@@ -167,8 +191,16 @@ pub fn scroll_wheel(
             ScrollAmount::Pixels(px) => (px.unsigned_abs() / 40).max(1),
         };
         for _ in 0..notches {
-            x11_button_event(btn_code, true)?;
-            x11_button_event(btn_code, false)?;
+            conn.xtest_fake_input(4, btn_code, 0, x11rb::NONE, 0, 0, 0)
+                .map_err(|e| OptikosError::Driver(format!("XTEST button press failed: {e}")))?;
+            conn.flush()
+                .map_err(|e| OptikosError::Driver(format!("X11 flush failed: {e}")))?;
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            conn.xtest_fake_input(5, btn_code, 0, x11rb::NONE, 0, 0, 0)
+                .map_err(|e| OptikosError::Driver(format!("XTEST button release failed: {e}")))?;
+            conn.flush()
+                .map_err(|e| OptikosError::Driver(format!("X11 flush failed: {e}")))?;
+            std::thread::sleep(std::time::Duration::from_millis(15));
         }
         return Ok(());
     }
@@ -267,12 +299,17 @@ pub fn clipboard_paste_text(
         let saved = read_clipboard_linux(session);
         write_clipboard_linux(session, text)?;
 
+        let (conn, _) = x11rb::connect(None)
+            .map_err(|e| OptikosError::Driver(format!("X11 connect failed: {e}")))?;
+
         if clear_first {
-            let _ = x11_send_key_combo(ModifierMask::CTRL, &KeyCode::Char('a'));
-            let _ = x11_send_key_combo(ModifierMask::empty(), &KeyCode::Backspace);
+            let _ = x11_send_key_combo_on(&conn, ModifierMask::CTRL, &KeyCode::Char('a'));
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let _ = x11_send_key_combo_on(&conn, ModifierMask::empty(), &KeyCode::Backspace);
+            std::thread::sleep(std::time::Duration::from_millis(15));
         }
 
-        let paste_res = x11_send_key_combo(ModifierMask::CTRL, &KeyCode::Char('v'));
+        let paste_res = x11_send_key_combo_on(&conn, ModifierMask::CTRL, &KeyCode::Char('v'));
         std::thread::sleep(std::time::Duration::from_millis(60));
 
         if let Some(prev) = saved {
@@ -594,7 +631,6 @@ fn x11_query_pointer() -> Option<Point> {
 #[cfg(target_os = "linux")]
 fn x11_motion_notify(point: Point) -> OptikosResult<()> {
     use x11rb::connection::Connection;
-    use x11rb::protocol::xtest::ConnectionExt as XtestExt;
     let (conn, screen_num) = x11rb::connect(None)
         .map_err(|e| OptikosError::Driver(format!("X11 connect failed: {e}")))?;
     let root = conn
@@ -603,23 +639,20 @@ fn x11_motion_notify(point: Point) -> OptikosResult<()> {
         .get(screen_num)
         .ok_or_else(|| OptikosError::Driver("missing X11 root screen".into()))?
         .root;
+    x11_motion_notify_on(&conn, root, point)
+}
+
+#[cfg(target_os = "linux")]
+fn x11_motion_notify_on(
+    conn: &impl x11rb::connection::Connection,
+    root: u32,
+    point: Point,
+) -> OptikosResult<()> {
+    use x11rb::protocol::xtest::ConnectionExt as XtestExt;
     let rx = i16::try_from(point.x.clamp(i32::from(i16::MIN), i32::from(i16::MAX))).unwrap_or(0);
     let ry = i16::try_from(point.y.clamp(i32::from(i16::MIN), i32::from(i16::MAX))).unwrap_or(0);
     conn.xtest_fake_input(6, 0, 0, root, rx, ry, 0)
         .map_err(|e| OptikosError::Driver(format!("XTEST motion failed: {e}")))?;
-    conn.flush()
-        .map_err(|e| OptikosError::Driver(format!("X11 flush failed: {e}")))
-}
-
-#[cfg(target_os = "linux")]
-fn x11_button_event(button: u8, pressed: bool) -> OptikosResult<()> {
-    use x11rb::connection::Connection;
-    use x11rb::protocol::xtest::ConnectionExt as XtestExt;
-    let (conn, _) = x11rb::connect(None)
-        .map_err(|e| OptikosError::Driver(format!("X11 connect failed: {e}")))?;
-    let event_type = if pressed { 4 } else { 5 }; // ButtonPress = 4, ButtonRelease = 5
-    conn.xtest_fake_input(event_type, button, 0, x11rb::NONE, 0, 0, 0)
-        .map_err(|e| OptikosError::Driver(format!("XTEST button event failed: {e}")))?;
     conn.flush()
         .map_err(|e| OptikosError::Driver(format!("X11 flush failed: {e}")))
 }
