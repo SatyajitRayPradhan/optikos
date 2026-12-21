@@ -365,7 +365,7 @@ impl PlatformDriver for LinuxDriver {
         };
 
         if matches!(resolved, Err(OptikosError::ElementNotFound { .. }))
-            && matches!(target, NodeTarget::Query(_))
+            && matches!(target, NodeTarget::Query(_) | NodeTarget::StableHash(_))
         {
             let _ =
                 self.capture_snapshot(&CaptureScope::ActiveWindow, &SnapshotOptions::default())?;
