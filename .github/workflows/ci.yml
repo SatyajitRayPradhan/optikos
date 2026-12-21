@@ -97,6 +97,9 @@ jobs:
 
       - name: Run E2E fixture test (Linux)
         if: runner.os == 'Linux'
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          GTK_MODULES: "gail:atk-bridge"
         run: |
           xvfb-run -a dbus-run-session -- \
             cargo test -p optikos-testapp --test e2e -- --ignored --nocapture

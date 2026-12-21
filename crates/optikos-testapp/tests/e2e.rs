@@ -135,8 +135,8 @@ fn e2e_fixture_full() {
 
     // 1. Launch optikos-testapp
     let child = Command::new(testapp)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
         .spawn()
         .expect("failed to launch optikos-testapp");
     let _guard = ChildGuard(child);
