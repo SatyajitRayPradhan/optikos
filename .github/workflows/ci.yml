@@ -98,7 +98,7 @@ jobs:
         run: |
           $url = "https://github.com/pal1000/mesa-dist-win/releases/download/24.3.2/mesa3d-24.3.2-release-msvc.7z"
           Invoke-WebRequest -Uri $url -OutFile mesa.7z
-          7z e mesa.7z x64/opengl32.dll -otarget/debug/ -y
+          7z e mesa.7z x64/*.dll -otarget/debug/ -y
           Remove-Item mesa.7z
 
       - name: Run E2E fixture test (Windows)
