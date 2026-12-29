@@ -1,3 +1,5 @@
+# Package manifest for `optikos-core`, the platform-agnostic core engine crate.
+# Inherits shared workspace metadata (version, edition, authors, license, repository).
 [package]
 name = "optikos-core"
 version.workspace = true
@@ -6,6 +8,14 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 
+# Core runtime dependencies (all versions inherited from the workspace manifest):
+# - `bitflags`: Compact bitmask flag types for UI states, capabilities, and options
+# - `serde` / `serde_json`: Serialization and JSON encoding/decoding
+# - `thiserror`: Ergonomic derive macros for structured `OptikosError` variants
+# - `xxhash-rust`: Fast non-cryptographic hashing for snapshot diffing and node identity
+# - `regex`: Pattern matching for selector queries and text filtering
+# - `rmp-serde`: MessagePack binary serialization for compact/OPTK framing
+# - `crc32fast`: Hardware-accelerated CRC32 checksums for frame integrity verification
 [dependencies]
 bitflags.workspace = true
 serde.workspace = true
@@ -16,9 +26,11 @@ regex.workspace = true
 rmp-serde.workspace = true
 crc32fast.workspace = true
 
+# Development and benchmarking dependencies.
 [dev-dependencies]
 criterion.workspace = true
 
+# Criterion micro-benchmark suite (`benches/core_benches.rs`) with the default test harness disabled.
 [[bench]]
 name = "core_benches"
 harness = false

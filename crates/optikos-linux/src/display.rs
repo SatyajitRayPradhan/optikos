@@ -1,5 +1,10 @@
-//! Linux display server detection (X11 vs. Wayland), monitor/DPI topology discovery,
-//! deterministic window handle hashing, and `/proc` process name lookup (SPEC §7.4, §10.2).
+//! Linux display server detection (`X11` vs. `Wayland` vs. `Headless`), monitor/DPI
+//! topology discovery, deterministic window handle hashing, and `/proc` process name
+//! lookup.
+//!
+//! Uses `x11rb` `XRandR` queries on X11 sessions and falls back to toolkit environment
+//! scale variables (`GDK_SCALE`, `QT_SCALE_FACTOR`, `ELM_SCALE`) with a default
+//! `1920x1080` primary display on Wayland or headless environments.
 
 use optikos_core::geometry::{BoundingBox, DisplayInfo};
 use xxhash_rust::xxh3::xxh3_64;
@@ -7,14 +12,23 @@ use xxhash_rust::xxh3::xxh3_64;
 /// Active Linux graphical display session protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionKind {
+    /// X11 display server session (`XDG_SESSION_TYPE=x11` or `DISPLAY` set).
     X11,
+    /// Wayland compositor session (`XDG_SESSION_TYPE=wayland` or `WAYLAND_DISPLAY` set).
     Wayland,
+    /// No graphical display server detected in the environment.
     Headless,
 }
 
 impl SessionKind {
-    /// Detects the active session kind from environment variables (`XDG_SESSION_TYPE`,
-    /// `WAYLAND_DISPLAY`, `DISPLAY`).
+    /// Detects the active Linux display session kind from environment variables.
+    ///
+    /// Checks `XDG_SESSION_TYPE` first (ASCII case-insensitive `"wayland"` or `"x11"`), then
+    /// falls back to the presence of `WAYLAND_DISPLAY` and `DISPLAY`. Returns
+    /// [`SessionKind::Headless`] if none match.
+    ///
+    /// # Returns
+    /// - The detected [`SessionKind`].
     #[must_use]
     pub fn detect() -> Self {
         if let Ok(session_type) = std::env::var("XDG_SESSION_TYPE") {
@@ -34,7 +48,18 @@ impl SessionKind {
     }
 }
 
-/// Computes a deterministic 64-bit `window_id` from an AT-SPI2 `(bus_name, object_path)` pair.
+/// Computes a deterministic 64-bit `window_id` from an AT-SPI2
+/// `(bus_name, object_path)` pair using `XXH3_64`.
+///
+/// Concatenates `bus_name`, `b':'`, and `object_path` into a contiguous buffer before
+/// hashing with `xxh3_64`.
+///
+/// # Inputs
+/// - `bus_name`: AT-SPI2 D-Bus connection name owning the window.
+/// - `object_path`: AT-SPI2 D-Bus object path of the window.
+///
+/// # Returns
+/// - A deterministic 64-bit window identifier (`u64`).
 #[must_use]
 pub fn compute_window_id(bus_name: &str, object_path: &str) -> u64 {
     let mut buf = Vec::with_capacity(bus_name.len() + 1 + object_path.len());
@@ -45,6 +70,15 @@ pub fn compute_window_id(bus_name: &str, object_path: &str) -> u64 {
 }
 
 /// Resolves the normalized executable name for a Linux `pid` via `/proc/<pid>/comm`.
+///
+/// Returns `"unknown"` when `pid == 0`. On Linux, reads and trims `/proc/<pid>/comm`; if
+/// unavailable, empty, or running on a non-Linux host, falls back to `"pid-<pid>"`.
+///
+/// # Inputs
+/// - `pid`: OS process ID to resolve.
+///
+/// # Returns
+/// - Resolved process name `String`.
 #[must_use]
 pub fn resolve_process_name(pid: u32) -> String {
     if pid == 0 {
@@ -63,8 +97,13 @@ pub fn resolve_process_name(pid: u32) -> String {
     format!("pid-{pid}")
 }
 
-/// Reads the user's configured desktop UI scale factor from standard toolkit environment
+/// Reads the configured desktop UI scale factor from standard toolkit environment
 /// variables (`GDK_SCALE`, `QT_SCALE_FACTOR`, `ELM_SCALE`), falling back to `1.0`.
+///
+/// Accepts the first variable whose trimmed value parses as a positive, finite `f32`.
+///
+/// # Returns
+/// - Detected UI scale factor (`f32`), or `1.0` if unset or invalid.
 #[must_use]
 pub fn detect_env_scale_factor() -> f32 {
     for var in ["GDK_SCALE", "QT_SCALE_FACTOR", "ELM_SCALE"] {
@@ -79,7 +118,18 @@ pub fn detect_env_scale_factor() -> f32 {
     1.0
 }
 
-/// Queries active monitor geometry and DPI scaling across X11 (`XRandR`) or Wayland/fallback.
+/// Queries active monitor geometry and DPI scaling across X11 (`XRandR`) or
+/// Wayland/fallback environments.
+///
+/// On Linux X11 sessions, invokes `query_x11_randr_displays()` and returns its result if
+/// non-empty. Otherwise returns a single primary `1920x1080` fallback display named
+/// `"linux-display-0"` scaled by [`detect_env_scale_factor`].
+///
+/// # Inputs
+/// - `session`: Active [`SessionKind`].
+///
+/// # Returns
+/// - Non-empty `Vec<DisplayInfo>` describing the active monitor topology.
 #[must_use]
 pub fn query_displays(session: SessionKind) -> Vec<DisplayInfo> {
     #[cfg(target_os = "linux")]
@@ -104,6 +154,18 @@ pub fn query_displays(session: SessionKind) -> Vec<DisplayInfo> {
 }
 
 /// Resolves the effective display `scale_factor` covering physical point `(x, y)`.
+///
+/// Returns the `scale_factor` of the first [`DisplayInfo`] whose bounds contain `(x, y)`.
+/// If no display contains the point, falls back to the primary display's `scale_factor`,
+/// or [`detect_env_scale_factor`] if no primary display is present.
+///
+/// # Inputs
+/// - `displays`: Slice of active [`DisplayInfo`] entries.
+/// - `x`: Physical horizontal coordinate.
+/// - `y`: Physical vertical coordinate.
+///
+/// # Returns
+/// - Effective DPI scale factor (`f32`).
 #[must_use]
 pub fn scale_factor_at(displays: &[DisplayInfo], x: i32, y: i32) -> f32 {
     for disp in displays {
@@ -117,6 +179,18 @@ pub fn scale_factor_at(displays: &[DisplayInfo], x: i32, y: i32) -> f32 {
         .map_or_else(detect_env_scale_factor, |d| d.scale_factor)
 }
 
+/// Enumerates connected X11 outputs and CRTC geometries via `x11rb`'s `XRandR`
+/// extension.
+///
+/// Connects to the default X11 display, fetches current screen resources and the primary
+/// output, and skips disconnected outputs or zero-sized CRTCs. When
+/// `detect_env_scale_factor()` is `1.0` and physical width (`mm_width`) is reported,
+/// computes approximate DPI and promotes `scale` to `2.0` (`>= 168 DPI`) or `1.5`
+/// (`>= 132 DPI`). Uses the output name as `id`, falling back to `"x11-output-<id>"`.
+///
+/// # Returns
+/// - `Some(Vec<DisplayInfo>)` on a successful X11 `XRandR` query, or `None` if connecting
+///   to X11 or fetching screen resources fails.
 #[cfg(target_os = "linux")]
 fn query_x11_randr_displays() -> Option<Vec<DisplayInfo>> {
     use x11rb::connection::Connection;
@@ -191,10 +265,14 @@ fn query_x11_randr_displays() -> Option<Vec<DisplayInfo>> {
     Some(displays)
 }
 
+/// Unit tests verifying deterministic `window_id` hashing and multi-monitor
+/// `scale_factor_at` resolution.
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Verifies [`compute_window_id`] returns identical hashes for the same
+    /// `(bus_name, object_path)` pair and distinct hashes when the object path differs.
     #[test]
     fn compute_window_id_is_deterministic_and_distinct() {
         let id1 = compute_window_id(":1.42", "/org/a11y/atspi/accessible/10");
@@ -204,6 +282,9 @@ mod tests {
         assert_ne!(id1, id3);
     }
 
+    /// Verifies [`scale_factor_at`] selects the matching monitor's scale factor (`1.0` on
+    /// primary, `2.0` on HiDPI) and falls back to the primary display for out-of-bounds
+    /// coordinates `(-100, -100)`.
     #[test]
     fn scale_factor_at_matches_monitor_bounds() {
         let displays = vec![

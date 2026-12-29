@@ -1,3 +1,11 @@
+//! Criterion micro-benchmark suite for `optikos-core`'s hot-path pipeline.
+//!
+//! Measures performance across synthetic UI trees of 100 to 1,000 nodes for:
+//! - Tree pruning, numbering, and deterministic hashing (`prune_and_hash`)
+//! - Selector query evaluation (`query_evaluate_1000_nodes`)
+//! - Incremental snapshot diffing (`diff_1000_nodes_1_change`)
+//! - Snapshot serialization to `CompactDsl`, `Json`, and binary `OPTK` (`codec_encode_1000_nodes`)
+
 use std::collections::HashSet;
 use std::hint::black_box;
 
@@ -13,6 +21,18 @@ use optikos_core::query::SelectorQuery;
 use optikos_core::role::Role;
 use optikos_core::snapshot::{CaptureScope, CaptureStats, SnapshotOptions, UiSnapshot};
 
+/// Generates a synthetic `"Benchmark Window"` [`UiNode`] tree sized approximately to
+/// `node_count` nodes.
+///
+/// Distributes child nodes evenly across `Panel` groups (roughly 20 nodes per group),
+/// cycling roles across [`Role::Button`], [`Role::TextField`] (with
+/// [`Capabilities::EDITABLE`] and a sample [`NodeValue::Text`]), and [`Role::Group`].
+///
+/// # Inputs
+/// - `node_count`: Approximate target number of leaf nodes to generate.
+///
+/// # Returns
+/// - A single-element `Vec<UiNode>` containing the root window node.
 fn build_synthetic_tree(node_count: usize) -> Vec<UiNode> {
     let mut root = UiNode::new(Role::Window, Capabilities::empty());
     root.name = Some("Benchmark Window".into());
@@ -63,6 +83,17 @@ fn build_synthetic_tree(node_count: usize) -> Vec<UiNode> {
     vec![root]
 }
 
+/// Builds a synthetic [`UiSnapshot`] that has already been pruned, numbered, and hashed.
+///
+/// Runs [`prune_and_number_roots`] and [`assign_tree_hashes`] (with app ID `"bench-app"`)
+/// on a tree produced by [`build_synthetic_tree`], then wraps it in a [`UiSnapshot`] for
+/// reuse in query, diff, and codec benchmarks.
+///
+/// # Inputs
+/// - `node_count`: Approximate target number of nodes in the snapshot.
+///
+/// # Returns
+/// - A prepared [`UiSnapshot`] ready for downstream evaluation benchmarks.
 fn build_prepared_snapshot(node_count: usize) -> UiSnapshot {
     let mut roots = build_synthetic_tree(node_count);
     let mut stats = CaptureStats::default();
@@ -76,6 +107,11 @@ fn build_prepared_snapshot(node_count: usize) -> UiSnapshot {
     snap
 }
 
+/// Benchmarks [`prune_and_number_roots`] followed by [`assign_tree_hashes`] across tree
+/// sizes of 100, 500, and 1,000 nodes.
+///
+/// Clones a prebuilt template tree on each iteration so tree construction overhead is
+/// excluded from the measurement.
 fn bench_prune_and_hash(c: &mut Criterion) {
     let mut group = c.benchmark_group("prune_and_hash");
     for size in [100usize, 500, 1_000] {
@@ -94,6 +130,8 @@ fn bench_prune_and_hash(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmarks [`SelectorQuery::evaluate`] for the selector `"role=Button"` against a
+/// prepared 1,000-node [`UiSnapshot`].
 fn bench_query_evaluate(c: &mut Criterion) {
     let snap = build_prepared_snapshot(1_000);
     let query = SelectorQuery::parse("role=Button").expect("valid selector");
@@ -102,6 +140,8 @@ fn bench_query_evaluate(c: &mut Criterion) {
     });
 }
 
+/// Benchmarks [`compute_delta`] between two 1,000-node snapshots differing by a single
+/// renamed button (`"Updated Button"`).
 fn bench_diff_snapshot(c: &mut Criterion) {
     let snap_a = build_prepared_snapshot(1_000);
     let mut snap_b = snap_a.clone();
@@ -117,6 +157,10 @@ fn bench_diff_snapshot(c: &mut Criterion) {
     });
 }
 
+/// Benchmarks encoding a prepared 1,000-node [`UiSnapshot`] into three wire formats:
+/// - `compact_dsl`: [`OutputFormat::CompactDsl`] with bounds and hashes enabled
+/// - `json`: [`OutputFormat::Json`] with bounds and hashes enabled
+/// - `binary_optk`: Binary `OPTK` framing via [`encode_binary_frame`]
 fn bench_codec_encode(c: &mut Criterion) {
     let snap = build_prepared_snapshot(1_000);
     let dsl_opts = FormatOptions {
@@ -145,6 +189,7 @@ fn bench_codec_encode(c: &mut Criterion) {
     group.finish();
 }
 
+// Registers all core benchmarks and generates the Criterion harness entry point.
 criterion_group!(
     benches,
     bench_prune_and_hash,

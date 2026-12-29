@@ -1,11 +1,23 @@
+//! 32-bit capability and state bitflags describing a [`crate::node::UiNode`].
+//!
+//! Defines [`Capabilities`] to pack supported interaction patterns, structural markers,
+//! runtime control states, security flags, and viewport geometry states into a compact
+//! `u32` bitmask serialized transparently via Serde.
+
 use std::fmt;
 
 use bitflags::bitflags;
 use serde::{Deserialize, Serialize};
 
 bitflags! {
-    /// 32-bit unsigned bitmask packing supported interaction patterns, structural
-    /// markers, runtime states, security flags, and viewport geometry states (SPEC §3.2).
+    /// 32-bit unsigned bitmask packing supported interaction patterns, structural markers,
+    /// runtime states, security flags, and viewport geometry states.
+    ///
+    /// Organizes flags into four bit bands:
+    /// - **Bits `0..=7`**: Supported action patterns (`CLICKABLE` through `RANGE_VALUE`).
+    /// - **Bit `8`**: Structural virtualization marker (`VIRTUALIZED`).
+    /// - **Bits `9..=15`**: Runtime interaction states (`FOCUSED` through `READONLY`).
+    /// - **Bits `16..=19`**: Security and geometry states (`PASSWORD` through `MODAL`).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
     #[serde(transparent)]
     pub struct Capabilities: u32 {
@@ -60,8 +72,12 @@ bitflags! {
 }
 
 impl Capabilities {
-    /// Mask covering all action-capable flags used during Stage 4 wrapper flattening
-    /// to determine whether a structural container is semantically interactive.
+    /// Bitmask combining all action-capable flags used during Stage 4 wrapper flattening to
+    /// determine whether a structural container is semantically interactive.
+    ///
+    /// Includes `CLICKABLE`, `EDITABLE`, `TOGGLEABLE`, `SELECTABLE`, `EXPANDABLE`,
+    /// `SCROLLABLE`, and `RANGE_VALUE`. Excludes `FOCUSABLE` so focus-only wrapper containers
+    /// can still be evaluated for flattening.
     pub const ACTION_MASK: Self = Self::from_bits_retain(
         Self::CLICKABLE.bits()
             | Self::EDITABLE.bits()
@@ -72,26 +88,65 @@ impl Capabilities {
             | Self::RANGE_VALUE.bits(),
     );
 
-    /// Returns `true` if the node supports at least one interactive action pattern.
+    /// Returns `true` if this bitmask includes at least one action-capable flag in
+    /// [`Capabilities::ACTION_MASK`].
+    ///
+    /// Used during Stage 4 wrapper flattening to distinguish semantically interactive
+    /// controls from passive or focus-only structural containers.
+    ///
+    /// # Inputs
+    /// - `self`: The [`Capabilities`] bitmask to inspect.
+    ///
+    /// # Returns
+    /// - `true` if any bit in [`Capabilities::ACTION_MASK`] is set; `false` otherwise.
     #[must_use]
     pub const fn is_interactive(self) -> bool {
         self.intersects(Self::ACTION_MASK)
     }
 
-    /// Returns `true` if the control is enabled and not marked read-only.
+    /// Returns `true` if the control is enabled and not marked [`Capabilities::DISABLED`].
+    ///
+    /// Note that this check only inspects `DISABLED`; callers that need to exclude
+    /// read-only controls should also test `!self.contains(Capabilities::READONLY)`.
+    ///
+    /// # Inputs
+    /// - `self`: The [`Capabilities`] bitmask to inspect.
+    ///
+    /// # Returns
+    /// - `true` when `DISABLED` is cleared; `false` when `DISABLED` is set.
     #[must_use]
     pub const fn is_operable(self) -> bool {
         !self.contains(Self::DISABLED)
     }
 
-    /// Returns `true` if the node is clipped offscreen or occluded by another surface.
+    /// Returns `true` if the node is clipped offscreen or covered by another window surface.
+    ///
+    /// Tests the union of [`Capabilities::OFFSCREEN`] and [`Capabilities::OCCLUDED`] to
+    /// determine whether pointer synthesis or visual visibility assumptions are unsafe.
+    ///
+    /// # Inputs
+    /// - `self`: The [`Capabilities`] bitmask to inspect.
+    ///
+    /// # Returns
+    /// - `true` if either `OFFSCREEN` or `OCCLUDED` is set; `false` otherwise.
     #[must_use]
     pub const fn is_obscured(self) -> bool {
         self.intersects(Self::OFFSCREEN.union(Self::OCCLUDED))
     }
 
-    /// Writes a compact, comma-separated lowercase flag list (e.g., `clickable,focused`)
-    /// suitable for `CompactDsl` output without allocating intermediate strings.
+    /// Writes a compact, deterministic, comma-separated lowercase flag list (for example,
+    /// `clickable,focusable,focused`) into `f` without allocating intermediate strings.
+    ///
+    /// Iterates a fixed ordered table of all 20 known flags so `CompactDsl` output and
+    /// snapshot diffs remain stable across platforms and runs. Note that
+    /// [`Capabilities::RANGE_VALUE`] formats as `"range"`.
+    ///
+    /// # Inputs
+    /// - `self`: The [`Capabilities`] bitmask to format.
+    /// - `f`: Destination [`fmt::Formatter`].
+    ///
+    /// # Returns
+    /// - `fmt::Result` propagated from writing to `f`; writes nothing when `self` is empty.
     pub fn write_dsl_flags(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         const ORDERED_FLAGS: &[(Capabilities, &str)] = &[
             (Capabilities::CLICKABLE, "clickable"),
@@ -130,16 +185,36 @@ impl Capabilities {
     }
 }
 
+/// Formats [`Capabilities`] as a comma-separated lowercase flag list by delegating to
+/// [`Capabilities::write_dsl_flags`].
+///
+/// # Inputs
+/// - `&self`: The [`Capabilities`] bitmask to format.
+/// - `f`: Destination [`fmt::Formatter`].
+///
+/// # Returns
+/// - `fmt::Result` from [`Capabilities::write_dsl_flags`].
 impl fmt::Display for Capabilities {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.write_dsl_flags(f)
     }
 }
 
+/// Unit tests verifying [`Capabilities`] bitmask helpers and `CompactDsl` string
+/// formatting.
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Verifies `is_interactive`, `is_operable`, `is_obscured`, and deterministic `Display`
+    /// ordering across representative button, passive label, and disabled button masks.
+    ///
+    /// Confirms that:
+    /// - `CLICKABLE | FOCUSABLE | FOCUSED` is interactive, operable, unobscured, and formats
+    ///   as `"clickable,focusable,focused"`.
+    /// - `FOCUSABLE | OFFSCREEN` is non-interactive, obscured, and formats as
+    ///   `"focusable,offscreen"`.
+    /// - `CLICKABLE | DISABLED` is not operable.
     #[test]
     fn action_mask_and_state_helpers() {
         let btn = Capabilities::CLICKABLE | Capabilities::FOCUSABLE | Capabilities::FOCUSED;
@@ -157,6 +232,8 @@ mod tests {
         assert!(!disabled_btn.is_operable());
     }
 
+    /// Verifies that `Capabilities::empty()` formats to an empty string (`""`) with no
+    /// leading or trailing commas.
     #[test]
     fn empty_capabilities_formats_empty() {
         assert_eq!(Capabilities::empty().to_string(), "");

@@ -1,3 +1,11 @@
+//! Golden-file regression test for `optikos-core`'s pruning, hashing, and encoding pipeline.
+//!
+//! Loads or constructs an anonymized `"Sign In"` dialog tree, runs
+//! [`prune_and_number_roots`] and [`assign_tree_hashes`], encodes the resulting
+//! [`UiSnapshot`] as both `CompactDsl` and `Json`, and compares against checked-in golden
+//! fixtures under `tests/golden/`. Set `OPTIKOS_UPDATE_GOLDEN=1` (or `true`) to regenerate
+//! the fixtures.
+
 use std::collections::HashSet;
 use std::env;
 use std::fs;
@@ -12,6 +20,10 @@ use optikos_core::prune::prune_and_number_roots;
 use optikos_core::role::Role;
 use optikos_core::snapshot::{CaptureScope, CaptureStats, SnapshotOptions, UiSnapshot};
 
+/// Resolves the workspace-level `tests/golden` directory relative to `CARGO_MANIFEST_DIR`.
+///
+/// # Returns
+/// - A [`PathBuf`] pointing to `<workspace_root>/tests/golden`.
 fn golden_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -20,12 +32,25 @@ fn golden_dir() -> PathBuf {
         .join("golden")
 }
 
+/// Checks whether the `OPTIKOS_UPDATE_GOLDEN` environment variable enables fixture updates.
+///
+/// Returns `true` when set to `"1"` or `"true"` (ASCII case-insensitive), and `false`
+/// otherwise or when unset.
 fn should_update() -> bool {
     env::var("OPTIKOS_UPDATE_GOLDEN")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
 }
 
+/// Constructs the synthetic `"Sign In"` dialog [`UiNode`] tree used to generate or fall
+/// back to the golden fixture.
+///
+/// Includes a window containing an empty wrapper group (to exercise pruning), a
+/// `"Credentials"` group, an editable `"Username"` text field with caret metadata, and
+/// `"Cancel"` / `"Continue"` buttons—all with fixed physical bounds at `1.0` scale.
+///
+/// # Returns
+/// - A single-element `Vec<UiNode>` containing the root dialog window.
 fn build_anonymized_dialog() -> Vec<UiNode> {
     let mut window = UiNode::new(Role::Window, Capabilities::empty());
     window.name = Some("Sign In".into());
@@ -63,6 +88,18 @@ fn build_anonymized_dialog() -> Vec<UiNode> {
     vec![window]
 }
 
+/// Compares `actual` output against the golden file at `path`, or overwrites it when
+/// [`should_update()`] is `true`.
+///
+/// Normalizes `\r\n` to `\n` before asserting equality so Windows CRLF checkouts do not
+/// trigger false-positive mismatches.
+///
+/// # Inputs
+/// - `path`: Path to the expected golden fixture file.
+/// - `actual`: Newly generated DSL or JSON string to verify or write.
+///
+/// # Panics
+/// - Panics if reading/writing the fixture fails, or if normalized contents differ.
 fn check_or_update(path: &PathBuf, actual: &str) {
     if should_update() {
         fs::write(path, actual).expect("failed to write golden file");
@@ -85,6 +122,13 @@ fn check_or_update(path: &PathBuf, actual: &str) {
     );
 }
 
+/// End-to-end golden test covering pruning, deterministic hashing, and snapshot encoding.
+///
+/// Loads `tests/golden/raw_dialog.json` (or builds it via [`build_anonymized_dialog`] when
+/// missing or updating), runs [`prune_and_number_roots`] and [`assign_tree_hashes`] with
+/// app ID `"golden-app"`, wraps the roots in a [`UiSnapshot`], encodes both
+/// [`OutputFormat::CompactDsl`] and [`OutputFormat::Json`] (with bounds and hashes enabled),
+/// and validates the outputs against `expected_pruned.dsl` and `expected_pruned.json`.
 #[test]
 fn golden_dialog_prune_hash_and_encode() {
     let dir = golden_dir();

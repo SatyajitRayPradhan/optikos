@@ -1,3 +1,9 @@
+//! Persistent local IPC daemon server and client for the `optikos` CLI.
+//!
+//! Manages the background process lifecycle, length-prefixed IPC framing, request/response
+//! serialization, and baseline snapshot caching used to compute incremental UI deltas
+//! across consecutive client invocations.
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,13 +19,28 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Mutex;
 
-/// Format tag for JSON-encoded daemon IPC frames.
+/// Format discriminator tag (`1`) identifying JSON-encoded daemon IPC frame payloads.
 pub const FRAME_TAG_JSON: u8 = 1;
 
-/// Maximum permitted IPC frame payload (16 MiB).
+/// Maximum permitted payload size, in bytes (16 MiB), for a single daemon IPC frame.
+///
+/// Enforced during frame encoding and decoding to bound memory allocation and reject
+/// malformed or oversized messages.
 pub const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-/// Default local IPC endpoint path for the current OS.
+/// Returns the default local IPC endpoint path for the host operating system.
+///
+/// Selects the platform-appropriate transport location:
+/// - **Windows:** Returns the named pipe path `r"\\.\pipe\optikos-daemon"`.
+/// - **Unix-like systems:** Returns `"$XDG_RUNTIME_DIR/optikos.sock"` when the
+///   `XDG_RUNTIME_DIR` environment variable is set; otherwise falls back to a
+///   process-scoped socket path under `"/tmp/optikos-<pid>.sock"`.
+///
+/// # Inputs
+/// - None.
+///
+/// # Returns
+/// - A `String` containing the default named pipe or Unix domain socket path.
 #[must_use]
 pub fn default_socket_path() -> String {
     #[cfg(windows)]
@@ -35,12 +56,33 @@ pub fn default_socket_path() -> String {
     }
 }
 
+/// Envelope for a single client-to-daemon IPC request frame.
+///
+/// Pairs a caller-assigned correlation identifier with the strongly typed command payload
+/// to be executed by the background `optikos` daemon.
+///
+/// # Fields
+/// - `request_id`: Correlation identifier echoed back in the matching [`DaemonResponse`].
+/// - `payload`: The [`DaemonCommand`] operation requested by the client.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonRequest {
     pub request_id: u64,
     pub payload: DaemonCommand,
 }
 
+/// Supported operations accepted by the local `optikos` IPC daemon.
+///
+/// Serialized with an internally tagged `"cmd"` discriminator in `snake_case`.
+///
+/// # Variants
+/// - `Ping`: Lightweight health check verifying daemon responsiveness.
+/// - `Snapshot`: Captures a UI tree for `scope` using `snap_opts` and `fmt_opts`, optionally
+///   encoded as a binary wire frame (`binary`) or computed as an incremental diff against the
+///   cached baseline snapshot (`delta`).
+/// - `Query`: Evaluates `query` against the live UI tree within `scope` using `snap_opts`.
+/// - `Act`: Executes a deterministic [`Action`] with the supplied [`ActionOptions`].
+/// - `Watch`: Subscribes to OS accessibility events matching `filter`, optionally capped at
+///   `max_events`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum DaemonCommand {
@@ -67,6 +109,21 @@ pub enum DaemonCommand {
     },
 }
 
+/// Envelope for a single daemon-to-client IPC response frame.
+///
+/// Echoes the originating `request_id`, indicates overall success via `ok`, and populates
+/// the appropriate result or error field depending on the executed [`DaemonCommand`].
+/// Optional fields set to `None` are omitted during serialization.
+///
+/// # Fields
+/// - `request_id`: Correlation identifier matching the originating [`DaemonRequest`].
+/// - `ok`: `true` when the command succeeded; `false` when an error occurred.
+/// - `text`: Optional UTF-8 text payload (e.g., rendered snapshot or delta output).
+/// - `binary_frame`: Optional raw binary wire frame bytes for `--binary` snapshots.
+/// - `json`: Optional structured JSON payload for `query` or `act` results.
+/// - `event`: Optional [`UiEvent`] yielded by a `watch` request.
+/// - `error`: Optional diagnostic message populated when `ok` is `false`.
+/// - `done`: Indicates whether this frame concludes the response for the request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonResponse {
     pub request_id: u64,
@@ -85,11 +142,41 @@ pub struct DaemonResponse {
     pub done: bool,
 }
 
+/// Shared mutable state held by the running `optikos` daemon server.
+///
+/// Guards access to the active OS driver and caches the most recent captured snapshot so
+/// subsequent `--delta` requests can compute incremental diffs.
+///
+/// # Fields
+/// - `driver`: Heap-allocated [`PlatformDriver`] handling live UI perception, actuation,
+///   and event subscriptions.
+/// - `last_snapshot`: Most recently captured [`UiSnapshot`] used as the baseline for
+///   incremental delta computation, or `None` before the first snapshot.
 struct DaemonState {
     driver: Box<dyn PlatformDriver>,
     last_snapshot: Option<UiSnapshot>,
 }
 
+/// Writes a single length-prefixed IPC frame to an asynchronous writer.
+///
+/// Validates that `payload` does not exceed [`MAX_IPC_FRAME_BYTES`], then writes the
+/// 4-byte little-endian payload length, the 1-byte `format_tag`, and the raw payload bytes
+/// before flushing the stream.
+///
+/// # Inputs
+/// - `writer`: Asynchronous byte sink implementing [`AsyncWrite`] and [`Unpin`].
+/// - `format_tag`: 1-byte format discriminator identifying the payload encoding (for example,
+///   [`FRAME_TAG_JSON`]).
+/// - `payload`: Raw frame body bytes to transmit.
+///
+/// # Returns
+/// - `Ok(())` once the header, payload, and flush complete successfully.
+///
+/// # Errors
+/// - Returns [`OptikosError::InvalidArgument`] if `payload.len()` exceeds
+///   [`MAX_IPC_FRAME_BYTES`].
+/// - Returns [`OptikosError::Driver`] if writing the length prefix, format tag, payload, or
+///   flushing the writer fails.
 async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     format_tag: u8,
@@ -121,6 +208,23 @@ async fn write_frame<W: AsyncWrite + Unpin>(
         .map_err(|e| OptikosError::Driver(format!("IPC flush failed: {e}")))
 }
 
+/// Reads a single length-prefixed IPC frame from an asynchronous reader.
+///
+/// Reads the 4-byte little-endian length prefix, verifies it does not exceed
+/// [`MAX_IPC_FRAME_BYTES`], reads the 1-byte format tag, and then reads the exact payload
+/// length into a newly allocated buffer.
+///
+/// # Inputs
+/// - `reader`: Asynchronous byte source implementing [`AsyncRead`] and [`Unpin`].
+///
+/// # Returns
+/// - `Ok(Some((tag, payload)))` containing the format discriminator byte and frame body.
+/// - `Ok(None)` if the stream reaches EOF cleanly while reading the length prefix.
+///
+/// # Errors
+/// - Returns [`OptikosError::Driver`] if the incoming length exceeds
+///   [`MAX_IPC_FRAME_BYTES`] or if any read operation fails (other than EOF at the frame
+///   boundary).
 async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> OptikosResult<Option<(u8, Vec<u8>)>> {
     let mut len_buf = [0u8; 4];
     match reader.read_exact(&mut len_buf).await {
@@ -146,6 +250,21 @@ async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> OptikosResult<Optio
     Ok(Some((tag, buf)))
 }
 
+/// Serializes a [`DaemonResponse`] as JSON and transmits it as a framed IPC message.
+///
+/// Encodes `resp` to compact JSON bytes using `serde_json` and forwards the result to
+/// [`write_frame`] with [`FRAME_TAG_JSON`].
+///
+/// # Inputs
+/// - `writer`: Asynchronous byte sink implementing [`AsyncWrite`] and [`Unpin`].
+/// - `resp`: Reference to the [`DaemonResponse`] envelope to serialize and send.
+///
+/// # Returns
+/// - `Ok(())` once the framed JSON response has been written and flushed.
+///
+/// # Errors
+/// - Returns [`OptikosError::Driver`] if JSON serialization fails or if [`write_frame`]
+///   returns an error.
 async fn send_json_response<W: AsyncWrite + Unpin>(
     writer: &mut W,
     resp: &DaemonResponse,
@@ -155,6 +274,22 @@ async fn send_json_response<W: AsyncWrite + Unpin>(
     write_frame(writer, FRAME_TAG_JSON, &bytes).await
 }
 
+/// Encodes a captured [`UiSnapshot`] into a terminal [`DaemonResponse`].
+///
+/// When `binary` is `true`, serializes the snapshot as a binary wire frame via
+/// [`encode_binary_frame`] and populates `binary_frame`. Otherwise, renders the snapshot
+/// as text via [`encode_snapshot`] using `fmt_opts` and populates `text`. Any encoding
+/// failure is converted into an error response via `err_resp`.
+///
+/// # Inputs
+/// - `request_id`: Correlation identifier echoed from the originating [`DaemonRequest`].
+/// - `snap`: Reference to the captured [`UiSnapshot`] to encode.
+/// - `fmt_opts`: Text formatting options applied when `binary` is `false`.
+/// - `binary`: When `true`, emits a binary wire frame instead of text output.
+///
+/// # Returns
+/// - A [`DaemonResponse`] with `done: true` containing either the encoded payload (`ok: true`)
+///   or a formatted error message (`ok: false`).
 fn encode_snap_response(
     request_id: u64,
     snap: &UiSnapshot,
@@ -192,6 +327,22 @@ fn encode_snap_response(
     }
 }
 
+/// Encodes an incremental [`SnapshotDelta`] into a terminal [`DaemonResponse`].
+///
+/// When `binary` is `true`, serializes the delta as a binary wire frame via
+/// [`encode_binary_frame`] and populates `binary_frame`. Otherwise, renders the delta as
+/// text via [`encode_delta`] using `fmt_opts` and populates `text`. Any encoding failure
+/// is converted into an error response via `err_resp`.
+///
+/// # Inputs
+/// - `request_id`: Correlation identifier echoed from the originating [`DaemonRequest`].
+/// - `delta`: Reference to the computed [`SnapshotDelta`] to encode.
+/// - `fmt_opts`: Text formatting options applied when `binary` is `false`.
+/// - `binary`: When `true`, emits a binary wire frame instead of text output.
+///
+/// # Returns
+/// - A [`DaemonResponse`] with `done: true` containing either the encoded delta payload
+///   (`ok: true`) or a formatted error message (`ok: false`).
 fn encode_delta_response(
     request_id: u64,
     delta: &SnapshotDelta,
@@ -229,6 +380,39 @@ fn encode_delta_response(
     }
 }
 
+/// Serves a single connected daemon IPC client over an asynchronous bidirectional stream.
+///
+/// Splits `stream` into read/write halves and loops over incoming length-prefixed JSON
+/// frames via [`read_frame`] until EOF. Each frame is deserialized as a [`DaemonRequest`]
+/// and dispatched to the matching [`DaemonCommand`] handler:
+/// - `Ping`: Immediately replies with `"pong"`.
+/// - `Snapshot`: Locks `state`, captures a [`UiSnapshot`], and updates `last_snapshot`.
+///   When `delta` is `true` and a prior baseline exists, computes a [`SnapshotDelta`]
+///   using [`DEFAULT_FULL_SYNC_THRESHOLD`]; emits the delta via [`encode_delta_response`]
+///   unless `full_snapshot_required` is set, in which case it falls back to
+///   [`encode_snap_response`].
+/// - `Query`: Locks `state`, evaluates `query` via `query_nodes`, and returns the matching
+///   nodes in `json`.
+/// - `Act`: Locks `state`, executes `action` via `execute_action`, and returns the outcome
+///   in `json`.
+/// - `Watch`: Locks `state` briefly to subscribe to OS accessibility events, then streams
+///   matching events as individual [`DaemonResponse`] frames with `done: false` until
+///   `max_events` is reached, followed by a terminal frame with `done: true`.
+///
+/// Malformed JSON payloads return an error [`DaemonResponse`] with `request_id: 0` without
+/// terminating the client loop.
+///
+/// # Inputs
+/// - `stream`: Connected bidirectional IPC stream implementing [`AsyncRead`], [`AsyncWrite`],
+///   and [`Unpin`].
+/// - `state`: Shared [`DaemonState`] protected by an async [`Mutex`].
+///
+/// # Returns
+/// - `Ok(())` when the client closes the connection cleanly at a frame boundary.
+///
+/// # Errors
+/// - Returns [`OptikosError`] if reading a frame from the stream or writing a serialized
+///   JSON response fails.
 async fn handle_client<S>(stream: S, state: Arc<Mutex<DaemonState>>) -> OptikosResult<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -391,6 +575,17 @@ where
     Ok(())
 }
 
+/// Constructs a terminal error [`DaemonResponse`] from an [`OptikosError`].
+///
+/// Sets `ok` to `false`, populates `error` with the formatted error message via
+/// `Display`, marks `done` as `true`, and leaves all payload fields as `None`.
+///
+/// # Inputs
+/// - `request_id`: Correlation identifier echoed from the originating [`DaemonRequest`].
+/// - `err`: The [`OptikosError`] describing the failure.
+///
+/// # Returns
+/// - A [`DaemonResponse`] ready to be serialized and transmitted to the client.
 fn err_resp(request_id: u64, err: OptikosError) -> DaemonResponse {
     DaemonResponse {
         request_id,
@@ -404,7 +599,36 @@ fn err_resp(request_id: u64, err: OptikosError) -> DaemonResponse {
     }
 }
 
-/// Runs the persistent local IPC daemon server.
+/// Starts the persistent local IPC daemon server and accepts incoming client connections.
+///
+/// Resolves the endpoint path from `socket_path` (falling back to [`default_socket_path`]),
+/// wraps `driver` inside a shared [`DaemonState`] mutex, and binds a platform-specific IPC
+/// listener:
+/// - **Unix-like systems:** Removes any stale socket file at `path`, binds a
+///   [`tokio::net::UnixListener`], restricts socket file permissions to `0o600`, and spawns
+///   a [`handle_client`] task for each accepted connection. Removes the socket file before
+///   returning on idle timeout.
+/// - **Windows:** Creates a sequence of named pipe server instances via
+///   [`tokio::net::windows::named_pipe::ServerOptions`] (marking only the first instance with
+///   `first_pipe_instance(true)`), awaits each client connection, and spawns a
+///   [`handle_client`] task per connection.
+///
+/// When `idle_timeout_sec` is greater than `0`, waiting for the next client connection is
+/// bounded by that duration; if it elapses without a new connection, the server exits
+/// cleanly with `Ok(())`.
+///
+/// # Inputs
+/// - `driver`: Heap-allocated [`PlatformDriver`] shared across all connected clients.
+/// - `socket_path`: Optional override for the Unix domain socket or Windows named pipe path.
+/// - `idle_timeout_sec`: Inactivity timeout in seconds before shutting down (`0` disables
+///   automatic termination).
+///
+/// # Returns
+/// - `Ok(())` if the server shuts down cleanly after exceeding `idle_timeout_sec`.
+///
+/// # Errors
+/// - Returns [`OptikosError::Driver`] if binding the Unix socket, creating a Windows named
+///   pipe instance, accepting a connection, or connecting a pipe client fails.
 pub async fn run_server(
     driver: Box<dyn PlatformDriver>,
     socket_path: Option<String>,
@@ -481,7 +705,32 @@ pub async fn run_server(
     }
 }
 
-/// Sends a single request to a running daemon and returns the final response.
+
+/// Connects to a running local `optikos` daemon, sends a single command, and awaits its
+/// response.
+///
+/// Resolves the IPC endpoint path from `socket_path` (falling back to
+/// [`default_socket_path`]), wraps `command` in a [`DaemonRequest`] with `request_id: 1`,
+/// serializes it as JSON, and connects over the platform-appropriate transport:
+/// - **Unix-like systems:** Connects to a [`tokio::net::UnixStream`] at `path`.
+/// - **Windows:** Opens a named pipe client via
+///   [`tokio::net::windows::named_pipe::ClientOptions`] at `path`.
+///
+/// Transmits the payload via [`write_frame`] using [`FRAME_TAG_JSON`], reads a single
+/// response frame via [`read_frame`], and deserializes it into a [`DaemonResponse`].
+///
+/// # Inputs
+/// - `socket_path`: Optional override for the Unix domain socket or Windows named pipe path.
+/// - `command`: The [`DaemonCommand`] payload to execute on the daemon.
+///
+/// # Returns
+/// - `Ok(DaemonResponse)` containing the deserialized response frame from the daemon.
+///
+/// # Errors
+/// - Returns [`OptikosError::Driver`] if serializing the request fails, if connecting to
+///   the Unix socket or opening the Windows named pipe fails, if frame I/O fails, if the
+///   daemon closes the connection before sending a response, or if deserializing the
+///   response JSON fails.
 pub async fn send_request(
     socket_path: Option<&str>,
     command: DaemonCommand,

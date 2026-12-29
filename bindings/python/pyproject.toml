@@ -1,3 +1,8 @@
+# Packaging configuration for the `optikos` Python ctypes bindings (PEP 517 / PEP 621).
+#
+# Uses `setuptools` (`>=61.0`) as the build backend, targets Python `>=3.10`, and
+# discovers packages under `bindings/python/` matching `optikos*`.
+
 [build-system]
 requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"

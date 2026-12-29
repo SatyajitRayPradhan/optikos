@@ -1,3 +1,7 @@
+# C/C++ header generation configuration for `optikos-ffi` using cbindgen.
+# Produces `optikos.h` with both C and C++ compatibility (`extern "C"` guards)
+# and exports only the public ABI types required by external FFI consumers.
+
 language = "C"
 cpp_compat = true
 include_guard = "OPTIKOS_H"
@@ -7,6 +11,7 @@ include_version = true
 tab_width = 4
 style = "both"
 
+# Public ABI types explicitly included in the generated header.
 [export]
 include = [
     "OptikosStatus",
@@ -15,6 +20,7 @@ include = [
     "OptikosEngine",
 ]
 
+# Enum variant naming rules for idiomatic C constants (e.g., `OPTIKOS_STATUS_OK`).
 [enum]
 rename_variants = "ScreamingSnakeCase"
 prefix_with_name = true

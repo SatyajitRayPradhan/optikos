@@ -1,3 +1,10 @@
+//! Incremental snapshot diffing and delta operation generation for `optikos-core`.
+//!
+//! Compares consecutive [`UiSnapshot`] instances to emit compact [`SnapshotDelta`]
+//! envelopes containing [`DeltaOp`] entries (`Added`, `Removed`, `Modified`, and
+//! `FocusMoved`), or signals `full_snapshot_required` when the proportion of changed nodes
+//! exceeds [`DEFAULT_FULL_SYNC_THRESHOLD`].
+
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
@@ -8,75 +15,141 @@ use crate::node::{NodeValue, UiNode};
 use crate::role::Role;
 use crate::snapshot::UiSnapshot;
 
-/// Default maximum ratio of added/removed nodes (`0.60` = 60%) before the diff
-/// engine signals that a full snapshot resync is more efficient than a delta (SPEC §4.4.C).
+/// Default maximum ratio of added/removed nodes (`0.60` = 60%) before the diff engine
+/// signals that a full snapshot resync is more efficient than transmitting an incremental
+/// delta.
 pub const DEFAULT_FULL_SYNC_THRESHOLD: f32 = 0.60;
 
-/// Incremental delta operation emitted between two consecutive snapshots (SPEC §4.4.B).
+/// Incremental delta operation emitted between two consecutive [`UiSnapshot`] instances.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum DeltaOp {
-    /// A new node/subtree appeared (`+` marker in Compact DSL).
+    /// A new node or subtree appeared (`+` marker in `CompactDsl`).
     Added {
+        /// Deterministic hash of the parent node, or `None` when added at root level.
         parent_hash: Option<u64>,
+        /// Zero-based position among the parent's children.
         sibling_index: usize,
+        /// Newly added [`UiNode`] (including its descendants).
         node: UiNode,
     },
-    /// A node present in `base_snapshot_id` disappeared (`-` marker in Compact DSL).
+    /// A node present in `base_snapshot_id` disappeared (`-` marker in `CompactDsl`).
     Removed {
+        /// Deterministic hash of the removed node.
         stable_hash: u64,
+        /// Ephemeral `@ref` ID the node carried in the base snapshot.
         former_ref_id: u32,
+        /// Semantic [`Role`] of the removed node.
         role: Role,
     },
-    /// A matched node changed one or more mutable fields (`~` marker in Compact DSL).
+    /// A matched node changed one or more mutable fields (`~` marker in `CompactDsl`).
     Modified {
+        /// Deterministic hash identifying the modified node across both snapshots.
         stable_hash: u64,
+        /// Ephemeral `@ref` ID assigned to the node in the target snapshot.
         new_ref_id: u32,
+        /// Updated `name` field (`Some(None)` indicates the name was cleared; `None` means unchanged).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<Option<String>>,
+        /// Updated `value` field (`Some(None)` indicates the value was cleared; `None` means unchanged).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         value: Option<Option<NodeValue>>,
+        /// Updated [`Capabilities`] bitmask when changed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         capabilities: Option<Capabilities>,
+        /// Updated [`BoundingBox`] (`Some(None)` indicates bounds were cleared; `None` means unchanged).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bounds: Option<Option<BoundingBox>>,
     },
-    /// Keyboard focus shifted between existing nodes (`>` marker in Compact DSL).
+    /// Keyboard focus shifted between nodes (`>` marker in `CompactDsl`).
     FocusMoved {
+        /// Deterministic hash of the previously focused node, if any.
         previous_hash: Option<u64>,
+        /// Deterministic hash of the newly focused node.
         new_hash: u64,
+        /// Ephemeral `@ref` ID of the newly focused node in the target snapshot.
         new_ref_id: u32,
     },
 }
 
-/// Compact incremental diff envelope between `base_snapshot_id` and `target_snapshot_id` (SPEC §4.4).
+/// Compact incremental diff envelope between `base_snapshot_id` and `target_snapshot_id`.
+///
+/// When `full_snapshot_required` is `true`, callers should transmit or render a full
+/// target snapshot instead of applying `operations`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotDelta {
+    /// Monotonic identifier of the baseline snapshot.
     pub base_snapshot_id: u64,
+    /// Monotonic identifier of the target snapshot.
     pub target_snapshot_id: u64,
+    /// `true` when the change ratio exceeded the configured threshold, indicating a full
+    /// resync is preferable to incremental patching.
     pub full_snapshot_required: bool,
+    /// Computed ratio of structural changes relative to the larger snapshot size.
     pub change_ratio: f32,
+    /// Ordered list of incremental [`DeltaOp`] mutations between the two snapshots.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub operations: Vec<DeltaOp>,
 }
 
 impl SnapshotDelta {
-    /// Returns `true` if zero structural, state, or focus changes occurred.
+    /// Returns `true` if zero structural, state, or focus changes occurred between the base
+    /// and target snapshots.
+    ///
+    /// Returns `false` whenever `full_snapshot_required` is `true` or `operations` contains
+    /// at least one [`DeltaOp`].
+    ///
+    /// # Inputs
+    /// - `&self`: The [`SnapshotDelta`] to inspect.
+    ///
+    /// # Returns
+    /// - `true` when no full resync is required and `operations` is empty; `false` otherwise.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         !self.full_snapshot_required && self.operations.is_empty()
     }
 }
 
+/// Internal flattened tree record used during snapshot diffing.
+///
+/// Pairs a borrowed [`UiNode`] with its parent link, sibling position, and precomputed
+/// subtree digest so structural comparisons avoid repeated recursive traversals.
 #[derive(Debug, Clone)]
 struct FlatEntry<'a> {
+    /// Borrowed reference to the node in either the base or target snapshot.
     node: &'a UiNode,
+    /// Deterministic `stable_hash` of the parent node, or `None` for root nodes.
     parent_hash: Option<u64>,
+    /// Zero-based index among the parent's children.
     sibling_index: usize,
+    /// Precomputed digest summarizing this node and its entire descendant subtree.
     subtree_digest: u64,
 }
 
-/// Computes a deterministic incremental `SnapshotDelta` between `prev` and `next` (SPEC §4.4).
+/// Computes a deterministic incremental [`SnapshotDelta`] between `prev` and `next`.
+///
+/// Flattens both snapshot trees while computing Merkle-style XXH3 subtree digests, indexes
+/// entries by `stable_hash`, and executes a three-pass diff:
+/// 1. **Removed nodes**: Emits [`DeltaOp::Removed`] for any `stable_hash` present in
+///    `prev` but absent from `next`.
+/// 2. **Added and modified nodes**: Emits [`DeltaOp::Added`] for new subtrees (tracking
+///    descendant hashes so child nodes are not emitted twice) and short-circuits unchanged
+///    subtrees when `subtree_digest` matches; otherwise compares mutable fields via
+///    `diff_matched_node`.
+/// 3. **Focus transitions**: Emits [`DeltaOp::FocusMoved`] if the currently focused node
+///    in `next` differs from the focused node in `prev`.
+///
+/// Finally, computes `change_ratio` as `added_or_removed_count / max(|prev|, |next|, 1)`
+/// and sets `full_snapshot_required` when it exceeds `max_change_ratio` (falling back to
+/// [`DEFAULT_FULL_SYNC_THRESHOLD`] if `max_change_ratio` is non-positive or non-finite).
+///
+/// # Inputs
+/// - `prev`: Baseline [`UiSnapshot`] to diff from.
+/// - `next`: Target [`UiSnapshot`] to diff to.
+/// - `max_change_ratio`: Threshold above which `full_snapshot_required` is set to `true`.
+///
+/// # Returns
+/// - A [`SnapshotDelta`] describing the transition from `prev` to `next`.
 #[must_use]
 pub fn compute_delta(
     prev: &UiSnapshot,
@@ -186,6 +259,26 @@ pub fn compute_delta(
     }
 }
 
+/// Recursively flattens a [`UiNode`] subtree into `out` while computing a deterministic
+/// 64-bit XXH3 Merkle subtree digest.
+///
+/// Reserves the node's slot in `out` before descending so pre-order traversal ordering is
+/// preserved, then backfills `subtree_digest` once all children finish. The digest folds:
+/// - `node.stable_hash` and `node.capabilities.bits()` (little-endian)
+/// - Tagged `name` bytes (`0x01` prefix) when present
+/// - Tagged JSON-serialized `value` bytes (`0x02` prefix) when present
+/// - Tagged physical `bounds` coordinates (`0x03` prefix, little-endian) when present
+/// - Each child's recursive `subtree_digest` in sibling order
+///
+/// # Inputs
+/// - `node`: Root [`UiNode`] of the subtree to flatten and hash.
+/// - `parent_hash`: Deterministic `stable_hash` of the parent node, or `None` for roots.
+/// - `sibling_index`: Zero-based index of `node` within its parent's children.
+/// - `out`: Destination vector accumulating pre-order [`FlatEntry`] records.
+/// - `digests`: Map recording `node.stable_hash -> subtree_digest` for fast lookup.
+///
+/// # Returns
+/// - The computed 64-bit XXH3 Merkle digest covering `node` and all of its descendants.
 fn flatten_with_digest<'a>(
     node: &'a UiNode,
     parent_hash: Option<u64>,
@@ -235,6 +328,15 @@ fn flatten_with_digest<'a>(
     digest
 }
 
+/// Recursively collects the 64-bit `stable_hash` of `node` and every descendant into `out`.
+///
+/// Called after emitting a [`DeltaOp::Added`] operation for a newly inserted container so
+/// subsequent pre-order iterations in [`compute_delta`] skip its descendants instead of
+/// emitting redundant per-child `Added` operations.
+///
+/// # Inputs
+/// - `node`: Root [`UiNode`] of the subtree whose hashes should be recorded.
+/// - `out`: Mutable [`HashSet`] accumulating visited `stable_hash` values.
 fn collect_subtree_hashes(node: &UiNode, out: &mut HashSet<u64>) {
     out.insert(node.stable_hash);
     for child in &node.children {
@@ -242,6 +344,22 @@ fn collect_subtree_hashes(node: &UiNode, out: &mut HashSet<u64>) {
     }
 }
 
+/// Compares mutable fields of two matched [`UiNode`] instances sharing the same
+/// `stable_hash` and builds a [`DeltaOp::Modified`] operation if any differ.
+///
+/// Checks `name`, `value`, `capabilities`, and `bounds` individually. For optional fields
+/// (`name`, `value`, `bounds`), `Some(None)` indicates the field was cleared in `next`,
+/// `Some(Some(val))` indicates it changed to `val`, and `None` indicates it remained
+/// unchanged.
+///
+/// # Inputs
+/// - `prev`: Baseline [`UiNode`] from the previous snapshot.
+/// - `next`: Updated [`UiNode`] from the target snapshot.
+///
+/// # Returns
+/// - `Some(DeltaOp::Modified { .. })` when at least one mutable field changed.
+/// - `None` when all compared fields are equal (for example, when only a descendant
+///   changed and caused the Merkle `subtree_digest` mismatch).
 fn diff_matched_node(prev: &UiNode, next: &UiNode) -> Option<DeltaOp> {
     let name_diff = if prev.name != next.name {
         Some(next.name.clone())
@@ -278,10 +396,33 @@ fn diff_matched_node(prev: &UiNode, next: &UiNode) -> Option<DeltaOp> {
     }
 }
 
+/// Returns the first node carrying [`Capabilities::FOCUSED`] in `snapshot`, if any.
+///
+/// Thin convenience entry point over [`find_focused_in_nodes`] that searches starting from
+/// `snapshot.roots` in depth-first pre-order. Used by [`compute_delta`] to detect focus
+/// transitions between snapshots.
+///
+/// # Inputs
+/// - `snapshot`: The [`UiSnapshot`] to search.
+///
+/// # Returns
+/// - `Some(&UiNode)` for the first focused node encountered, or `None` if no node has
+///   [`Capabilities::FOCUSED`] set.
 fn find_focused_node(snapshot: &UiSnapshot) -> Option<&UiNode> {
     find_focused_in_nodes(&snapshot.roots)
 }
 
+/// Recursively searches a slice of [`UiNode`] trees in depth-first pre-order for the
+/// first node carrying [`Capabilities::FOCUSED`].
+///
+/// Checks each node before descending into its children so the earliest focused node in
+/// tree order is returned immediately without scanning the remainder of the snapshot.
+///
+/// # Inputs
+/// - `nodes`: Slice of sibling [`UiNode`] entries to inspect.
+///
+/// # Returns
+/// - `Some(&UiNode)` referencing the first focused node found, or `None` if none match.
 fn find_focused_in_nodes(nodes: &[UiNode]) -> Option<&UiNode> {
     for node in nodes {
         if node.capabilities.contains(Capabilities::FOCUSED) {
@@ -293,11 +434,29 @@ fn find_focused_in_nodes(nodes: &[UiNode]) -> Option<&UiNode> {
     }
     None
 }
+
+/// Unit tests verifying [`compute_delta`] detection of node modifications, subtree
+/// additions, and keyboard focus transitions.
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::snapshot::CaptureScope;
 
+    /// Builds a synthetic [`UiSnapshot`] representing a window with a `"Remember me"` checkbox
+    /// and an optional `"Continue"` button.
+    ///
+    /// Sets fixed `stable_hash` values (`0x1000` window, `0x2000` checkbox, `0x3000` button)
+    /// so consecutive snapshots align reliably across diff assertions.
+    ///
+    /// # Inputs
+    /// - `id`: Monotonic snapshot ID (also added to `1_000` for the timestamp).
+    /// - `checked`: When `true`, adds [`Capabilities::CHECKED`] and [`Capabilities::FOCUSED`]
+    ///   to the checkbox.
+    /// - `extra_btn`: When `true`, appends a clickable `"Continue"` button (`ref_id = 3`,
+    ///   `stable_hash = 0x3000`) to the window.
+    ///
+    /// # Returns
+    /// - A populated [`UiSnapshot`] for diff test assertions.
     fn make_snapshot(id: u64, checked: bool, extra_btn: bool) -> UiSnapshot {
         let mut snap = UiSnapshot::new(id, 1_000 + id, "windows", CaptureScope::ActiveWindow);
         let mut win = UiNode::new(Role::Window, Capabilities::empty());
@@ -327,6 +486,16 @@ mod tests {
         snap
     }
 
+    /// Verifies that [`compute_delta`] simultaneously emits `Modified`, `Added`, and
+    /// `FocusMoved` operations when a checkbox is checked and focused alongside a newly
+    /// added button.
+    ///
+    /// Diffs `make_snapshot(1, false, false)` against `make_snapshot(2, true, true)` using
+    /// [`DEFAULT_FULL_SYNC_THRESHOLD`], asserting `full_snapshot_required` is `false` and
+    /// that `operations` contains:
+    /// - `DeltaOp::Modified` for `stable_hash: 0x2000`
+    /// - `DeltaOp::Added` for the new `"Continue"` button
+    /// - `DeltaOp::FocusMoved` with `new_hash: 0x2000`
     #[test]
     fn detects_modified_checkbox_added_button_and_focus_shift() {
         let s1 = make_snapshot(1, false, false);

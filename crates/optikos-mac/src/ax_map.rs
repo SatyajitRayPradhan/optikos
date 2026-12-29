@@ -1,8 +1,26 @@
+//! Normalization of macOS Accessibility `AXRole` / `AXSubrole` strings and runtime
+//! state flags into canonical `optikos_core` [`Role`] and [`Capabilities`] types.
+//!
+//! Also provides sensitive-field detection so credential values are redacted at the
+//! driver boundary.
+
 use optikos_core::capabilities::Capabilities;
 use optikos_core::role::Role;
 
 /// Maps macOS Accessibility `AXRole` and optional `AXSubrole` strings into Optikos's
-/// canonical `Role` taxonomy (SPEC §3.1, §10.3).
+/// canonical [`Role`] taxonomy.
+///
+/// Checks `ax_subrole` first for high-specificity overrides (such as
+/// `"AXSecureTextField"`, `"AXSearchField"`, `"AXTabButton"`, window buttons, toggles,
+/// dialogs, floating windows, lists, and rows) before falling back to `ax_role`.
+/// Unrecognized or empty values map to [`Role::Unknown`].
+///
+/// # Inputs
+/// - `ax_role`: Primary macOS Accessibility role string (for example, `"AXButton"`).
+/// - `ax_subrole`: Optional subrole string (for example, `Some("AXSecureTextField")`).
+///
+/// # Returns
+/// - Canonical [`Role`] discriminant.
 #[must_use]
 pub fn map_ax_role(ax_role: &str, ax_subrole: Option<&str>) -> Role {
     if let Some(sub) = ax_subrole {
@@ -62,7 +80,28 @@ pub fn map_ax_role(ax_role: &str, ax_subrole: Option<&str>) -> Role {
     }
 }
 
-/// Computes baseline `Capabilities` flags from role, subrole, and runtime AX state flags (SPEC §3.2).
+/// Computes baseline [`Capabilities`] flags from the mapped [`Role`], raw AX
+/// role/subrole strings, and runtime AX state flags.
+///
+/// Starts from role-implied defaults, then adds:
+/// - [`Capabilities::EXPANDABLE`] for `"AXPopUpButton"` and `"AXMenuButton"`.
+/// - [`Capabilities::PASSWORD`], [`Capabilities::EDITABLE`], and
+///   [`Capabilities::FOCUSABLE`] for `"AXSecureTextField"`.
+/// - [`Capabilities::EDITABLE`] when `is_settable_value` is `true` on text/combo roles.
+/// - [`Capabilities::DISABLED`], [`Capabilities::FOCUSED`], and
+///   [`Capabilities::SELECTED`] from the corresponding boolean flags.
+///
+/// # Inputs
+/// - `role`: Canonical [`Role`] produced by [`map_ax_role`].
+/// - `ax_role`: Raw macOS `AXRole` string.
+/// - `ax_subrole`: Optional raw macOS `AXSubrole` string.
+/// - `enabled`: `true` when the element is enabled; `false` sets `DISABLED`.
+/// - `focused`: `true` when the element holds keyboard focus.
+/// - `selected`: `true` when the element is selected.
+/// - `is_settable_value`: `true` when `AXValue` is writable on the element.
+///
+/// # Returns
+/// - Combined [`Capabilities`] bitflags.
 #[must_use]
 pub fn infer_ax_capabilities(
     role: Role,
@@ -133,8 +172,22 @@ pub fn infer_ax_capabilities(
     caps
 }
 
-/// Returns `true` when the AX role/subrole or accessible label indicates a credential field
-/// whose value must be scrubbed to `"[REDACTED]"` at the driver boundary (SPEC §1.2.4, §8.1).
+/// Returns `true` when the AX role, subrole, accessible name, or identifier indicates a
+/// credential or secret field whose value must be scrubbed to `"[REDACTED]"` at the
+/// driver boundary.
+///
+/// Matches `"AXSecureTextField"` on `ax_role` or `ax_subrole`, or case-insensitive
+/// substrings (`"password"`, `"passcode"`, `"secret"`, `"api_key"`, `"apikey"`,
+/// `"private_key"`, `"cvv"`, `"ssn"`) in `name` or `identifier`.
+///
+/// # Inputs
+/// - `ax_role`: Raw macOS `AXRole` string.
+/// - `ax_subrole`: Optional raw macOS `AXSubrole` string.
+/// - `name`: Optional accessible label/title.
+/// - `identifier`: Optional developer/accessibility identifier (`AXIdentifier`).
+///
+/// # Returns
+/// - `true` if the field should be treated as sensitive and redacted; `false` otherwise.
 #[must_use]
 pub fn is_sensitive_ax_field(
     ax_role: &str,

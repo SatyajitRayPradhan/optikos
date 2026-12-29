@@ -1,3 +1,7 @@
+# Package metadata for the `optikos-win` Windows platform driver crate.
+# All standard metadata fields are inherited from the root workspace `Cargo.toml`
+# (`[workspace.package]`) so versioning, edition, licensing, and repository URLs stay
+# synchronized across every crate in the workspace.
 [package]
 name = "optikos-win"
 version.workspace = true
@@ -6,9 +10,19 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 
+# Cross-platform dependency shared on all build targets.
+# `optikos-core` supplies the canonical UI tree types, `PlatformDriver` trait,
+# action/event models, error types, and hashing/pruning utilities.
 [dependencies]
 optikos-core = { path = "../optikos-core" }
 
+# Windows-only dependencies compiled exclusively when `target_os = "windows"`.
+# - `windows`: Official Microsoft Rust bindings for Win32 and COM APIs (UI Automation,
+#   windowing, input injection, clipboard, and process inspection).
+# - `windows-core`: Core COM/WinRT abstractions (`Result`, `HRESULT`, `BSTR`, `Interface`,
+#   and smart pointers) used alongside `windows`.
+# - `xxhash-rust`: Fast non-cryptographic hashing (xxHash) used for deterministic node
+#   fingerprinting or identifier generation on Windows.
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
 windows-core.workspace = true

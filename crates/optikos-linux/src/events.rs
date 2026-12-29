@@ -1,11 +1,27 @@
-//! Real-time Linux AT-SPI2 D-Bus accessibility signal subscriber running on a
-//! dedicated background worker thread (SPEC §7.3, §10.4.A).
+//! Real-time Linux AT-SPI2 D-Bus accessibility signal subscriber running on a dedicated
+//! background worker thread.
+//!
+//! Exposes [`subscribe_atspi_events`], which connects to the AT-SPI2 accessibility bus
+//! on Linux, registers event listeners with `org.a11y.atspi.Registry`, translates raw
+//! D-Bus signals into [`optikos_core::event::UiEvent`] values, and returns a bounded
+//! [`EventStream`]. On non-Linux hosts, returns `UnsupportedOnPlatform`.
 
 use optikos_core::error::{OptikosError, OptikosResult};
 use optikos_core::event::{EventFilter, EventStream};
 
-/// Starts a background AT-SPI2 D-Bus signal listener matching `filter` and returns
-/// a bounded `EventStream` that automatically terminates the listener when dropped.
+/// Starts a background AT-SPI2 D-Bus signal listener matching `filter` and returns a
+/// bounded [`EventStream`] that receives translated UI events.
+///
+/// Delegates to `subscribe_atspi_events_linux` on Linux targets. On non-Linux hosts,
+/// returns [`OptikosError::UnsupportedOnPlatform`].
+///
+/// # Inputs
+/// - `filter`: [`EventFilter`] selecting which accessibility event categories to forward.
+///
+/// # Returns
+/// - `Ok(EventStream)` backed by the background listener thread.
+/// - `Err(OptikosError)` if the AT-SPI2 bus is unreachable, thread spawning fails, or the
+///   host OS is not Linux.
 pub fn subscribe_atspi_events(filter: EventFilter) -> OptikosResult<EventStream> {
     #[cfg(target_os = "linux")]
     {
@@ -22,6 +38,7 @@ pub fn subscribe_atspi_events(filter: EventFilter) -> OptikosResult<EventStream>
     }
 }
 
+/// Linux-only `zbus` implementation of the background AT-SPI2 D-Bus event pump.
 #[cfg(target_os = "linux")]
 mod linux_events {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -41,6 +58,19 @@ mod linux_events {
     use super::*;
     use crate::display::{compute_window_id, resolve_process_name};
 
+    /// Verifies AT-SPI2 bus reachability synchronously, opens a blocking D-Bus connection,
+    /// creates a bounded [`EventStream`], and spawns the `"optikos-linux-atspi-events"`
+    /// worker thread.
+    ///
+    /// # Inputs
+    /// - `filter`: [`EventFilter`] applied to the created [`EventStream`].
+    ///
+    /// # Returns
+    /// - `Ok(EventStream)` connected to the running background event loop.
+    /// - `Err(OptikosError::AccessibilityPermissionDenied)` if the AT-SPI2 bus address
+    ///   cannot be resolved.
+    /// - `Err(OptikosError::Driver)` if parsing the bus address, connecting via `zbus`, or
+    ///   spawning the worker thread fails.
     pub fn subscribe_atspi_events_linux(filter: EventFilter) -> OptikosResult<EventStream> {
         // Verify AT-SPI2 bus reachability synchronously before spawning background pump.
         let addr = resolve_bus_addr().map_err(|msg| OptikosError::AccessibilityPermissionDenied {
@@ -66,6 +96,12 @@ mod linux_events {
         Ok(stream)
     }
 
+    /// Resolves the AT-SPI2 accessibility bus address from `AT_SPI_BUS_ADDRESS` or via
+    /// `org.a11y.Bus.GetAddress` on the D-Bus session bus.
+    ///
+    /// # Returns
+    /// - `Ok(String)` containing the AT-SPI2 bus address.
+    /// - `Err(String)` describing why the bus address could not be obtained.
     fn resolve_bus_addr() -> Result<String, String> {
         if let Ok(env_addr) = std::env::var("AT_SPI_BUS_ADDRESS") {
             let trimmed = env_addr.trim();
@@ -82,6 +118,18 @@ mod linux_events {
             .map_err(|e| format!("org.a11y.Bus.GetAddress failed: {e}"))
     }
 
+    /// Registers core AT-SPI2 registry event subscriptions and continuously pumps matching
+    /// D-Bus signals into `publisher`.
+    ///
+    /// Registers `object:state-changed:focused`, `object:children-changed`,
+    /// `object:property-change`, `object:announcement`, `window:`, and `focus:` with
+    /// `org.a11y.atspi.Registry`, then iterates over incoming `Signal` messages using a
+    /// buffered `MessageIterator` (capacity `256`). Translates each signal via
+    /// [`translate_signal`] and publishes it non-blockingly.
+    ///
+    /// # Inputs
+    /// - `conn`: Active blocking AT-SPI2 D-Bus connection.
+    /// - `publisher`: [`EventPublisher`] forwarding events to the consumer's [`EventStream`].
     fn run_event_loop(conn: Connection, publisher: EventPublisher) {
         // Register AT-SPI2 registry event listeners so applications emit D-Bus signals.
         if let Ok(reg_proxy) = Proxy::new(
@@ -142,6 +190,30 @@ mod linux_events {
         }
     }
 
+    /// Translates a raw AT-SPI2 D-Bus signal message into a platform-neutral [`UiEvent`].
+    ///
+    /// Deserializes the standard AT-SPI2 signal body tuple `(detail, detail1, detail2, data,
+    /// props)` and maps the following interfaces and members:
+    /// - `org.a11y.atspi.Event.Focus` → [`UiEvent::FocusChanged`]
+    /// - `org.a11y.atspi.Event.Window` (`Create`, `Destroy`/`Close`, `Activate`, `Minimize`,
+    ///   `Restore`/`Maximize`) → [`UiEvent::WindowLifecycle`]
+    /// - `org.a11y.atspi.Event.Object`:
+    ///   - `StateChanged` (`detail == "focused"`) → [`UiEvent::FocusChanged`]
+    ///   - `ChildrenChanged` (`"add*"` / `"remove*"` / other) → [`UiEvent::StructureChanged`]
+    ///   - `PropertyChange` → [`UiEvent::PropertyChanged`] (as [`ChangedProperty::Name`])
+    ///   - `Announcement` → [`UiEvent::LiveRegionAlert`] (`LivePoliteness::Polite`)
+    ///
+    /// # Inputs
+    /// - `conn`: Active blocking D-Bus connection (used to resolve sender PID on window
+    ///   events).
+    /// - `iface`: D-Bus signal interface name.
+    /// - `member`: D-Bus signal member name.
+    /// - `sender`: D-Bus sender bus name.
+    /// - `path`: D-Bus object path emitting the signal.
+    /// - `msg`: Raw `zbus::Message` carrying the signal payload.
+    ///
+    /// # Returns
+    /// - `Some(UiEvent)` when the signal maps to a supported event type, or `None` otherwise.
     fn translate_signal(
         conn: &Connection,
         iface: &str,
@@ -261,6 +333,17 @@ mod linux_events {
         }
     }
 
+    /// Queries `org.freedesktop.DBus.GetConnectionUnixProcessID` to resolve the OS process
+    /// ID owning a D-Bus `sender` name.
+    ///
+    /// Returns `0` if proxy creation or the D-Bus call fails.
+    ///
+    /// # Inputs
+    /// - `conn`: Active blocking D-Bus connection.
+    /// - `sender`: Unique D-Bus sender name from the signal header.
+    ///
+    /// # Returns
+    /// - Unix PID as `u32`, or `0` on failure.
     fn query_sender_pid(conn: &Connection, sender: &str) -> u32 {
         let Ok(proxy) = Proxy::new(
             conn,
@@ -275,6 +358,11 @@ mod linux_events {
             .unwrap_or(0)
     }
 
+    /// Returns the current Unix epoch timestamp in milliseconds, falling back to `0` if the
+    /// system clock precedes `UNIX_EPOCH` and saturating to `u64::MAX` on overflow.
+    ///
+    /// # Returns
+    /// - Current wall-clock timestamp in milliseconds (`u64`).
     fn now_epoch_ms() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)

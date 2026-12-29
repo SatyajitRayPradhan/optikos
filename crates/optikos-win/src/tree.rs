@@ -1,3 +1,11 @@
+//! Windows UI Automation (COM/UIA) tree extraction, cache-request construction, and
+//! bounded element-handle caching.
+//!
+//! Defines [`WinHandleCache`] to retain live `IUIAutomationElement` references across
+//! recent snapshots, [`build_tree_cache_request`] to prefetch properties, patterns,
+//! and direct children in a single cross-process RPC call, and [`RawWinNode`] to carry
+//! extracted `UiNode` subtrees alongside their native COM handles before pruning.
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -36,7 +44,10 @@ use crate::uia_map::{
 };
 
 /// Bounded ring-buffer cache of live `IUIAutomationElement` COM handles keyed by
-/// `(snapshot_id, ref_id)` and `stable_hash` (SPEC §5.4).
+/// `(snapshot_id, ref_id)` and `stable_hash`.
+///
+/// Tracks snapshot insertion order in a `VecDeque` so the oldest snapshot's
+/// `by_ref` entries are evicted once `max_snapshots` is reached.
 #[derive(Debug)]
 pub struct WinHandleCache {
     max_snapshots: usize,
@@ -45,6 +56,7 @@ pub struct WinHandleCache {
     by_hash: HashMap<u64, IUIAutomationElement>,
 }
 
+/// Creates a [`WinHandleCache`] retaining up to `3` snapshots.
 impl Default for WinHandleCache {
     fn default() -> Self {
         Self::new(3)
@@ -52,6 +64,14 @@ impl Default for WinHandleCache {
 }
 
 impl WinHandleCache {
+    /// Creates a new [`WinHandleCache`] bounded to `max_snapshots` (clamped to `1..=16`).
+    ///
+    /// # Inputs
+    /// - `max_snapshots`: Maximum number of snapshot IDs to keep in the `by_ref` ring
+    ///   buffer.
+    ///
+    /// # Returns
+    /// - An empty [`WinHandleCache`] instance.
     #[must_use]
     pub fn new(max_snapshots: usize) -> Self {
         Self {
@@ -62,6 +82,16 @@ impl WinHandleCache {
         }
     }
 
+    /// Inserts all `(ref_id, stable_hash, IUIAutomationElement)` bindings for a newly
+    /// captured snapshot.
+    ///
+    /// If `snapshot_order.len() >= self.max_snapshots`, evicts the oldest `snapshot_id`
+    /// and retains only `by_ref` entries from newer snapshots before recording the new
+    /// handles in both `by_ref` and `by_hash`.
+    ///
+    /// # Inputs
+    /// - `snapshot_id`: Monotonic identifier of the captured snapshot.
+    /// - `handles`: Handle bindings collected from the pruned snapshot tree.
     pub fn insert_snapshot_handles(
         &mut self,
         snapshot_id: u64,
@@ -80,11 +110,28 @@ impl WinHandleCache {
         }
     }
 
+    /// Looks up a cached `IUIAutomationElement` by `(snapshot_id, ref_id)`.
+    ///
+    /// # Inputs
+    /// - `snapshot_id`: Snapshot ID to query.
+    /// - `ref_id`: Snapshot-local `@ref_id` of the target node.
+    ///
+    /// # Returns
+    /// - `Some(IUIAutomationElement)` clone if still cached; `None` otherwise.
     #[must_use]
     pub fn get_by_ref(&self, snapshot_id: u64, ref_id: u32) -> Option<IUIAutomationElement> {
         self.by_ref.get(&(snapshot_id, ref_id)).cloned()
     }
 
+    /// Looks up a cached `IUIAutomationElement` by `ref_id` in the most recently inserted
+    /// snapshot.
+    ///
+    /// # Inputs
+    /// - `ref_id`: Snapshot-local `@ref_id` of the target node.
+    ///
+    /// # Returns
+    /// - `Some((snapshot_id, IUIAutomationElement))` if a latest snapshot exists and
+    ///   contains `ref_id`; `None` otherwise.
     #[must_use]
     pub fn get_latest_by_ref(&self, ref_id: u32) -> Option<(u64, IUIAutomationElement)> {
         let latest = *self.snapshot_order.back()?;
@@ -94,11 +141,20 @@ impl WinHandleCache {
             .map(|el| (latest, el))
     }
 
+    /// Looks up a cached `IUIAutomationElement` by its deterministic `stable_hash`.
+    ///
+    /// # Inputs
+    /// - `stable_hash`: 64-bit stable node hash.
+    ///
+    /// # Returns
+    /// - `Some(IUIAutomationElement)` clone if present; `None` otherwise.
     #[must_use]
     pub fn get_by_hash(&self, stable_hash: u64) -> Option<IUIAutomationElement> {
         self.by_hash.get(&stable_hash).cloned()
     }
 
+    /// Drops all cached snapshot IDs and retained `IUIAutomationElement` COM references
+    /// from `snapshot_order`, `by_ref`, and `by_hash`.
     pub fn clear(&mut self) {
         self.snapshot_order.clear();
         self.by_ref.clear();
@@ -106,8 +162,22 @@ impl WinHandleCache {
     }
 }
 
-/// Builds a single `IUIAutomationCacheRequest` that prefetches all core properties,
-/// supported patterns, and direct children in a single cross-process RPC call (SPEC §4.2.A, §10.1.A).
+/// Builds an `IUIAutomationCacheRequest` that prefetches core element properties,
+/// pattern-backed properties, supported control patterns, and direct children in a
+/// single cross-process RPC call.
+///
+/// Configures `TreeScope_Element | TreeScope_Children`, registers `22` properties
+/// (identity, geometry, state, and pattern-backed values consumed by `uia_map.rs`),
+/// and registers `11` control pattern IDs. Individual `AddProperty`/`AddPattern`
+/// errors are ignored so older controls/providers do not abort cache creation.
+///
+/// # Inputs
+/// - `uia`: Active `IUIAutomation` instance.
+///
+/// # Returns
+/// - `Ok(IUIAutomationCacheRequest)` ready for `ElementFromHandleBuildCache` and
+///   `GetCachedChildren`.
+/// - `Err(OptikosError::Driver)` if `CreateCacheRequest` or `SetTreeScope` fails.
 pub fn build_tree_cache_request(
     uia: &IUIAutomation,
 ) -> OptikosResult<IUIAutomationCacheRequest> {
@@ -169,7 +239,12 @@ pub fn build_tree_cache_request(
     Ok(req)
 }
 
-/// Extracted raw tree node paired with its native COM `IUIAutomationElement` handle.
+/// Extracted raw UIA tree node paired with its native COM `IUIAutomationElement`
+/// handle and child subtrees.
+///
+/// Used as an intermediate representation during tree traversal so pure
+/// `optikos_core::node::UiNode` trees can be separated from COM handles during
+/// pruning and re-numbering.
 #[derive(Debug)]
 pub struct RawWinNode {
     pub node: UiNode,
@@ -178,8 +253,16 @@ pub struct RawWinNode {
 }
 
 impl RawWinNode {
-    /// Converts `RawWinNode` into a pure `optikos_core::node::UiNode` tree while collecting
-    /// `(temp_ref_id, IUIAutomationElement)` pairs for post-pruning handle binding.
+    /// Recursively converts `RawWinNode` into a pure `optikos_core::node::UiNode` tree
+    /// while recording `(temp_ref_id, IUIAutomationElement)` pairs into `element_map`
+    /// for post-pruning handle binding.
+    ///
+    /// # Inputs
+    /// - `element_map`: Output map populated with each node's COM handle keyed by its
+    ///   temporary `ref_id as usize`.
+    ///
+    /// # Returns
+    /// - The pure [`UiNode`] tree with matching recursive `children`.
     pub fn into_ui_node(self, element_map: &mut HashMap<usize, IUIAutomationElement>) -> UiNode {
         let key = self.node.ref_id as usize;
         element_map.insert(key, self.element);
@@ -194,7 +277,12 @@ impl RawWinNode {
     }
 }
 
-/// Traversal context enforcing cycle detection, depth limits, node limits, and wall-clock budget.
+/// Mutable per-window traversal state enforcing cycle detection, depth limits, raw
+/// node budgets, and wall-clock timeouts while walking a UIA tree.
+///
+/// Tracks `visited_runtime_ids` to prevent infinite loops on cyclic providers,
+/// carries the shared `cache_request` and `scale_factor`, and allocates monotonic
+/// temporary `next_temp_id` values used to re-bind COM handles after pruning.
 pub struct TraversalContext<'a> {
     pub cache_request: &'a IUIAutomationCacheRequest,
     pub options: &'a SnapshotOptions,
@@ -205,7 +293,28 @@ pub struct TraversalContext<'a> {
     pub next_temp_id: u32,
 }
 
-/// Walks a top-level `HWND` root using batched `BuildUpdatedCache` calls (SPEC §4.2, §10.1.A).
+/// Walks a top-level Win32 `HWND` root using batched `IUIAutomationCacheRequest`
+/// hydration (`ElementFromHandleBuildCache` followed by `BuildUpdatedCache` per
+/// child).
+///
+/// Builds the cache request via [`build_tree_cache_request`], resolves the window's
+/// effective DPI scale factor via [`scale_factor_for_window`], initializes a
+/// [`TraversalContext`] bounded by `options.timeout_ms`, and descends from depth `0`
+/// via [`walk_cached_element`].
+///
+/// # Inputs
+/// - `uia`: Active `IUIAutomation` instance.
+/// - `hwnd`: Top-level window handle to capture.
+/// - `options`: [`SnapshotOptions`] controlling depth, node budget, timeout, and
+///   offscreen/metadata inclusion.
+/// - `stats`: Mutable [`CaptureStats`] updated with visited counts and truncation flags.
+///
+/// # Returns
+/// - `Ok(Some(RawWinNode))` containing the extracted raw subtree and COM handles.
+/// - `Ok(None)` if the root exceeded the budget/deadline or was skipped by cycle
+///   detection.
+/// - `Err(OptikosError::Driver)` if creating the cache request or calling
+///   `ElementFromHandleBuildCache` fails.
 pub fn extract_window_tree(
     uia: &IUIAutomation,
     hwnd: HWND,
@@ -230,6 +339,35 @@ pub fn extract_window_tree(
     Ok(walk_cached_element(&root_elem, 0, false, &mut ctx))
 }
 
+/// Recursively converts a cache-hydrated `IUIAutomationElement` and its children into
+/// a [`RawWinNode`] subtree.
+///
+/// Execution steps:
+/// 1. Enforces the wall-clock `deadline`, raw node visit cap (`max_nodes * 4`), and
+///    `RuntimeId`-based cycle detection; marks `truncated_by_depth_or_budget` when a
+///    limit stops traversal.
+/// 2. Reads cached core properties and patterns (`extract_cached_patterns`), marks
+///    descendants of `Role::Document` as untrusted, and detects multi-line `Edit`
+///    controls (`50004` with `TextPattern`).
+/// 3. Falls back to cached `LegacyIAccessible` properties for older Win32 controls
+///    missing `name` or capabilities, and reads up to `4096` characters from
+///    `TextPattern::DocumentRange` when no value is populated on non-password fields.
+/// 4. Converts non-empty bounding rectangles to DPI-aware [`BoundingBox`] values,
+///    assigns a temporary `ref_id`, enforces password redaction, and attaches
+///    [`PlatformMeta`] when `include_raw_meta` is set or the node is untrusted.
+/// 5. Descends into cached children (unless offscreen without `include_offscreen` or
+///    `VIRTUALIZED`, or at `max_depth`), calling `BuildUpdatedCache` on each child
+///    before recursing.
+///
+/// # Inputs
+/// - `elem`: Cache-hydrated `IUIAutomationElement` for the current node.
+/// - `depth`: Zero-based recursion depth from the window root.
+/// - `in_untrusted_doc`: `true` if any ancestor was a `Role::Document`.
+/// - `ctx`: Mutable [`TraversalContext`] holding budgets, cache request, and stats.
+///
+/// # Returns
+/// - `Some(RawWinNode)` for the visited element and its collected children.
+/// - `None` if stopped by deadline, raw node limit, or duplicate `RuntimeId`.
 fn walk_cached_element(
     elem: &IUIAutomationElement,
     depth: u32,
@@ -410,6 +548,16 @@ fn walk_cached_element(
     })
 }
 
+/// Invokes a cached `BSTR` property getter, converts it to UTF-8, trims surrounding
+/// whitespace, and collapses empty strings to `None`.
+///
+/// # Inputs
+/// - `f`: Closure calling a cached UIA getter returning `windows::core::Result<BSTR>`.
+///
+/// # Returns
+/// - `Some(String)` containing the trimmed non-empty string.
+/// - `None` if the getter fails, UTF-8 conversion fails, or the trimmed string is
+///   empty.
 fn read_cached_bstr<F>(f: F) -> Option<String>
 where
     F: FnOnce() -> windows::core::Result<BSTR>,
@@ -424,6 +572,18 @@ where
     }
 }
 
+/// Reads a UIA element's native `SAFEARRAY` `RuntimeId` into an owned `Vec<i32>` for
+/// cycle detection, always destroying the COM `SAFEARRAY` before returning.
+///
+/// Treats arrays with `len == 0` or `len > 64` as empty (`Some(Vec::new())`) to avoid
+/// unbounded allocations on malformed providers.
+///
+/// # Inputs
+/// - `elem`: Live `IUIAutomationElement` to query.
+///
+/// # Returns
+/// - `Some(Vec<i32>)` containing the runtime ID elements (or empty if out of range).
+/// - `None` if `GetRuntimeId` fails, returns null, or has zero dimensions / null data.
 fn read_runtime_id(elem: &IUIAutomationElement) -> Option<Vec<i32>> {
     let sa_ptr: *mut SAFEARRAY = unsafe { elem.GetRuntimeId() }.ok()?;
     if sa_ptr.is_null() {

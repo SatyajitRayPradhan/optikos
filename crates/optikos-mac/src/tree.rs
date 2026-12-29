@@ -1,3 +1,12 @@
+//! macOS Accessibility (`AXUIElement`) tree capture, display/window enumeration,
+//! hit-testing, and bounded handle caching.
+//!
+//! Enumerates active Quartz displays and visible windows, traverses `AXUIElement`
+//! hierarchies with batched attribute IPC (`ax_copy_multi_attrs`), maps roles and
+//! capabilities via `ax_map`, and retains live `AXUIElementRef` handles in
+//! [`HandleRegistry`] across recent snapshots. Compiled exclusively on
+//! `target_os = "macos"`.
+
 #![cfg(target_os = "macos")]
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -27,18 +36,40 @@ use crate::ax_sys::{
     CGGetActiveDisplayList, CGMainDisplayID, CGPoint, CGSize, CGWindowListCopyWindowInfo, CfRef,
 };
 
+/// Maximum byte length retained for general text/value fields during tree capture to
+/// bound snapshot memory usage.
 const MAX_FIELD_BYTES: usize = 8192;
+/// Maximum byte length retained for node labels/titles during tree capture.
 const MAX_LABEL_BYTES: usize = 1024;
-/// Default number of recent snapshots retained in `HandleRegistry` (SPEC §5.4.A).
+/// Default number of recent snapshots retained in [`HandleRegistry`].
 pub const DEFAULT_HANDLE_REGISTRY_CAPACITY: usize = 4;
 
 /// Thread-safe, reference-counted wrapper around a retained `AXUIElementRef`.
+///
+/// Wraps [`CfRef`] so the underlying CoreFoundation object is retained on clone and
+/// released deterministically on drop.
 pub struct RetainedAxElement(pub CfRef);
 
-// SAFETY: `AXUIElementRef` objects are immutable Mach IPC proxies safe to share across threads.
+/// Marks [`RetainedAxElement`] as [`Send`] so retained `AXUIElementRef` handles can be
+/// moved across threads.
+///
+/// # Safety
+/// `AXUIElementRef` objects are immutable Mach IPC proxies safe to transfer between
+/// threads.
 unsafe impl Send for RetainedAxElement {}
+
+/// Marks [`RetainedAxElement`] as [`Sync`] so retained `AXUIElementRef` handles can be
+/// shared across threads.
+///
+/// # Safety
+/// `AXUIElementRef` objects are immutable Mach IPC proxies safe to share concurrently.
 unsafe impl Sync for RetainedAxElement {}
 
+/// Retains a new independent reference to the underlying `AXUIElementRef` via
+/// [`CfRef::retained`].
+///
+/// # Panics
+/// Panics if the wrapped pointer is unexpectedly null.
 impl Clone for RetainedAxElement {
     fn clone(&self) -> Self {
         let retained = unsafe { CfRef::retained(self.0.as_ptr()) }
@@ -48,26 +79,40 @@ impl Clone for RetainedAxElement {
 }
 
 impl RetainedAxElement {
-    /// Returns the underlying raw `AXUIElementRef` pointer.
+    /// Returns the underlying raw `AXUIElementRef` pointer without transferring ownership.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`RetainedAxElement`] wrapper.
+    ///
+    /// # Returns
+    /// - Raw `AXUIElementRef` valid for the lifetime of `self`.
     #[must_use]
     pub fn as_ptr(&self) -> AXUIElementRef {
         self.0.as_ptr()
     }
 }
 
+/// Per-snapshot map of ephemeral `@ref_id` values to live [`RetainedAxElement`]
+/// handles stored inside [`HandleRegistry`].
 struct SnapshotHandles {
+    /// Monotonic snapshot identifier assigned when the snapshot was captured.
     snapshot_id: u64,
+    /// Map from snapshot-local `ref_id` to its retained `AXUIElementRef`.
     by_ref: HashMap<u32, RetainedAxElement>,
 }
 
 /// Bounded ring-buffer registry retaining live `AXUIElementRef` handles across the
-/// most recent snapshots so `act` can target `@ref_id` or `#stable_hash` directly (SPEC §5.4.A).
+/// most recent snapshots so actions can target `@ref_id` or `#stable_hash` directly.
 pub struct HandleRegistry {
+    /// Maximum number of snapshots retained in `ring` (at least `1`).
     max_snapshots: usize,
+    /// FIFO ring buffer of per-snapshot `@ref_id` handle maps.
     ring: VecDeque<SnapshotHandles>,
+    /// Map of the most recently seen [`RetainedAxElement`] for each `stable_hash`.
     by_hash: HashMap<u64, RetainedAxElement>,
 }
 
+/// Initializes a [`HandleRegistry`] with [`DEFAULT_HANDLE_REGISTRY_CAPACITY`].
 impl Default for HandleRegistry {
     fn default() -> Self {
         Self::new(DEFAULT_HANDLE_REGISTRY_CAPACITY)
@@ -75,7 +120,16 @@ impl Default for HandleRegistry {
 }
 
 impl HandleRegistry {
-    /// Creates a new `HandleRegistry` retaining at most `max_snapshots` snapshots.
+    /// Creates a new [`HandleRegistry`] retaining at most `max_snapshots` snapshots.
+    ///
+    /// Clamps `max_snapshots` to a minimum of `1` so at least the latest snapshot is
+    /// always retained.
+    ///
+    /// # Inputs
+    /// - `max_snapshots`: Maximum number of recent snapshots kept in the ring buffer.
+    ///
+    /// # Returns
+    /// - Empty [`HandleRegistry`] configured with the bounded capacity.
     #[must_use]
     pub fn new(max_snapshots: usize) -> Self {
         Self {
@@ -85,8 +139,16 @@ impl HandleRegistry {
         }
     }
 
-    /// Inserts `(ref_id, stable_hash, handle)` bindings for `snapshot_id`, evicting
-    /// and releasing the oldest snapshot's handles when capacity is exceeded.
+    /// Inserts `(ref_id, stable_hash, handle)` bindings for `snapshot_id`, evicting and
+    /// releasing the oldest snapshot's `@ref_id` handles when capacity is exceeded.
+    ///
+    /// Also updates `by_hash` with the latest handle for each `stable_hash`.
+    ///
+    /// # Inputs
+    /// - `&mut self`: The [`HandleRegistry`] instance.
+    /// - `snapshot_id`: Identifier of the snapshot being recorded.
+    /// - `bindings`: List of `(ref_id, stable_hash, RetainedAxElement)` entries captured
+    ///   for this snapshot.
     pub fn insert_snapshot(
         &mut self,
         snapshot_id: u64,
@@ -109,6 +171,17 @@ impl HandleRegistry {
     }
 
     /// Looks up a retained `AXUIElementRef` by `(snapshot_id, ref_id)`.
+    ///
+    /// Searches `ring` in reverse (newest-first) for `snapshot_id` and returns a cloned
+    /// [`RetainedAxElement`] if `ref_id` is present.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`HandleRegistry`] instance.
+    /// - `snapshot_id`: Snapshot ID owning `ref_id`.
+    /// - `ref_id`: Ephemeral `@ref` identifier within that snapshot.
+    ///
+    /// # Returns
+    /// - `Some(RetainedAxElement)` if still retained; `None` if evicted or absent.
     #[must_use]
     pub fn get_by_ref(&self, snapshot_id: u64, ref_id: u32) -> Option<RetainedAxElement> {
         self.ring
@@ -119,30 +192,59 @@ impl HandleRegistry {
     }
 
     /// Looks up the most recently seen retained `AXUIElementRef` by `stable_hash`.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`HandleRegistry`] instance.
+    /// - `stable_hash`: Deterministic 64-bit node fingerprint.
+    ///
+    /// # Returns
+    /// - `Some(RetainedAxElement)` if cached; `None` otherwise.
     #[must_use]
     pub fn get_by_hash(&self, stable_hash: u64) -> Option<RetainedAxElement> {
         self.by_hash.get(&stable_hash).cloned()
     }
 
-    /// Releases all retained `AXUIElementRef` handles immediately.
+    /// Releases all retained `AXUIElementRef` handles immediately by clearing both `ring`
+    /// and `by_hash`.
+    ///
+    /// # Inputs
+    /// - `&mut self`: The [`HandleRegistry`] instance.
     pub fn clear(&mut self) {
         self.ring.clear();
         self.by_hash.clear();
     }
 }
 
+/// Metadata describing a single visible on-screen macOS window returned by
+/// [`enumerate_windows`].
 #[derive(Debug, Clone)]
 pub struct MacWindowMeta {
+    /// CoreGraphics window identifier (`kCGWindowNumber`).
     pub window_id: u64,
+    /// POSIX process ID of the owning application (`kCGWindowOwnerPID`).
     pub pid: i32,
+    /// Display name of the owning application (`kCGWindowOwnerName`).
     pub owner_name: String,
+    /// Window title (`kCGWindowName`), empty if unavailable or untitled.
     pub title: String,
+    /// Window bounding box in logical global display coordinates.
     pub bounds: BoundingBox,
+    /// CoreGraphics window layer (`0` represents standard application windows).
     pub layer: i64,
+    /// Front-to-back stacking index (`0` = frontmost enumerated window).
     pub z_order: u32,
 }
 
-/// Enumerates active Quartz displays and Retina backing scale factors (SPEC §7.4, §10.3).
+/// Enumerates active Quartz displays and computes Retina backing scale factors.
+///
+/// Queries up to `32` active display IDs via `CGGetActiveDisplayList`, compares each
+/// display's pixel width (`CGDisplayPixelsWide`) against its logical point width
+/// (`CGDisplayBounds`) to compute `scale_factor` (floored at `1.0`), and marks the
+/// display matching `CGMainDisplayID()` as primary.
+///
+/// # Returns
+/// - `Vec<DisplayInfo>` describing each active display, or an empty vector if display
+///   enumeration fails.
 #[must_use]
 pub fn enumerate_displays() -> Vec<DisplayInfo> {
     let mut ids = [0 as CGDirectDisplayID; 32];
@@ -179,7 +281,15 @@ pub fn enumerate_displays() -> Vec<DisplayInfo> {
     out
 }
 
-/// Enumerates visible on-screen macOS windows in front-to-back Z-order via `CGWindowListCopyWindowInfo`.
+/// Enumerates visible on-screen macOS windows in front-to-back Z-order via
+/// `CGWindowListCopyWindowInfo`.
+///
+/// Filters to standard layer-`0` windows with a positive owner PID and bounding box
+/// dimensions greater than `1.0 x 1.0`, excluding desktop elements.
+///
+/// # Returns
+/// - `Vec<MacWindowMeta>` ordered front-to-back with sequential `z_order` indices, or
+///   an empty vector if window listing or dictionary key allocation fails.
 #[must_use]
 pub fn enumerate_windows() -> Vec<MacWindowMeta> {
     let opts = kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements;
@@ -273,7 +383,13 @@ pub fn enumerate_windows() -> Vec<MacWindowMeta> {
     windows
 }
 
-/// Resolves the PID of the currently focused macOS application via `AXUIElementCreateSystemWide`.
+/// Resolves the POSIX process ID of the currently focused macOS application via
+/// `AXUIElementCreateSystemWide` and the `"AXFocusedApplication"` attribute.
+///
+/// # Returns
+/// - `Some(pid)` when `AXUIElementGetPid` succeeds with a positive process ID.
+/// - `None` if creating the system-wide element, copying `"AXFocusedApplication"`, or
+///   reading the PID fails.
 #[must_use]
 pub fn frontmost_app_pid() -> Option<i32> {
     let sys = CfRef::new(unsafe { AXUIElementCreateSystemWide() })?;
@@ -287,8 +403,21 @@ pub fn frontmost_app_pid() -> Option<i32> {
     }
 }
 
-/// Returns `true` if `owner_name` matches known Chromium- or Electron-based macOS apps
-/// that require `AXManualAccessibility` / `AXEnhancedUserInterface` (SPEC §10.3.A).
+/// Returns `true` if `owner_name` matches a known Chromium- or Electron-based macOS
+/// application that requires `AXManualAccessibility` / `AXEnhancedUserInterface` to
+/// expose its full Accessibility tree.
+///
+/// Performs a case-insensitive trimmed exact match against a curated list of browsers
+/// and Electron apps (Chrome, Chromium, Brave, Edge, Arc, Vivaldi, Opera, Electron,
+/// VS Code, Cursor, Windsurf, Slack, Discord, Notion, Obsidian, Spotify, Figma, Postman,
+/// Linear, Microsoft Teams) and substring checks for `"electron"`, `"chromium"`, and
+/// `"chrome"`.
+///
+/// # Inputs
+/// - `owner_name`: Owning application name (`kCGWindowOwnerName`).
+///
+/// # Returns
+/// - `true` when the app should have manual/enhanced AX enabled; `false` otherwise.
 #[must_use]
 pub fn is_electron_or_chromium_app(owner_name: &str) -> bool {
     let lower = owner_name.trim().to_ascii_lowercase();
@@ -321,7 +450,18 @@ pub fn is_electron_or_chromium_app(owner_name: &str) -> bool {
         || lower.contains("chrome")
 }
 
-/// Enables Chromium/Electron accessibility bridge on macOS (`AXManualAccessibility = true`, SPEC §10.3.A).
+/// Enables the Chromium/Electron accessibility bridge on macOS by setting both
+/// `"AXManualAccessibility"` and `"AXEnhancedUserInterface"` to `kCFBooleanTrue` on the
+/// target application element.
+///
+/// Errors are ignored because non-Electron applications or older versions may reject
+/// one or both attributes.
+///
+/// # Inputs
+/// - `app_elem`: Raw `AXUIElementRef` representing the target application process.
+///
+/// # Safety
+/// `app_elem` must be a valid, non-null CoreFoundation `AXUIElementRef`.
 pub unsafe fn activate_electron_ax(app_elem: AXUIElementRef) {
     if let Some(attr) = cf_string("AXManualAccessibility") {
         unsafe {
@@ -335,7 +475,21 @@ pub unsafe fn activate_electron_ax(app_elem: AXUIElementRef) {
     }
 }
 
-/// Captures a complete `UiSnapshot` on macOS using batched `AXUIElement` traversal (SPEC §4, §10.3).
+/// Captures a complete [`UiSnapshot`] on macOS using batched `AXUIElement` traversal
+/// without retaining handles in a [`HandleRegistry`].
+///
+/// Thin wrapper delegating to [`capture_mac_snapshot_with_registry`] with
+/// `registry = None`.
+///
+/// # Inputs
+/// - `snapshot_id`: Monotonic identifier assigned to the resulting snapshot.
+/// - `scope`: [`CaptureScope`] selecting which windows or processes to capture.
+/// - `options`: [`SnapshotOptions`] controlling traversal depth, node budget, timeouts,
+///   and pruning.
+///
+/// # Returns
+/// - `Ok(UiSnapshot)` containing the pruned, numbered, and hashed snapshot.
+/// - `Err(OptikosError)` if `scope` is unsupported or matches no visible windows.
 pub fn capture_mac_snapshot(
     snapshot_id: u64,
     scope: &CaptureScope,
@@ -344,7 +498,35 @@ pub fn capture_mac_snapshot(
     capture_mac_snapshot_with_registry(snapshot_id, scope, options, None)
 }
 
-/// Captures a `UiSnapshot` and optionally records retained `AXUIElementRef` handles into `registry`.
+/// Captures a [`UiSnapshot`] on macOS using batched `AXUIElement` traversal and
+/// optionally records retained [`RetainedAxElement`] handles into `registry`.
+///
+/// Execution steps:
+/// 1. Enumerates active displays (`enumerate_displays`), visible layer-`0` windows
+///    (`enumerate_windows`), and the frontmost app PID (`frontmost_app_pid`).
+/// 2. Filters `all_windows` according to `scope`, returning
+///    [`OptikosError::ElementNotFound`] if empty or [`OptikosError::InvalidArgument`]
+///    for unsupported variants.
+/// 3. Clamps traversal limits (`per_call_ipc_timeout_ms` to `25..=2000`, `timeout_ms`
+///    to `100..=15_000`, `max_depth` to `1..=128`, `max_nodes` to `1..=25_000`).
+/// 4. Iterates target windows, recording [`WindowContext`] entries and traversing each
+///    unique owning PID once (enabling Electron/Chromium AX when matched) via
+///    `walk_ax_element`.
+/// 5. Assigns deterministic hashes (`assign_tree_hashes`), prunes and numbers the roots
+///    (`prune_and_number_roots`), optionally populates `registry` with surviving handle
+///    bindings (`collect_handle_bindings`), and fills [`CaptureStats`] and Unix epoch
+///    timestamp metadata.
+///
+/// # Inputs
+/// - `snapshot_id`: Monotonic identifier assigned to the resulting snapshot.
+/// - `scope`: [`CaptureScope`] restricting which windows/processes to capture.
+/// - `options`: [`SnapshotOptions`] governing budgets, timeouts, and pruning.
+/// - `registry`: Optional mutable [`HandleRegistry`] to populate with live handles.
+///
+/// # Returns
+/// - `Ok(UiSnapshot)` containing displays, window contexts, pruned roots, and stats.
+/// - `Err(OptikosError::InvalidArgument)` for unsupported `CaptureScope` variants.
+/// - `Err(OptikosError::ElementNotFound)` when no visible window matches `scope`.
 pub fn capture_mac_snapshot_with_registry(
     snapshot_id: u64,
     scope: &CaptureScope,
@@ -500,6 +682,17 @@ pub fn capture_mac_snapshot_with_registry(
     Ok(snap)
 }
 
+/// Recursively collects `(ref_id, stable_hash, RetainedAxElement)` bindings for all
+/// nodes in the pruned tree that still have an entry in `temp_handles`.
+///
+/// Called after `prune_and_number_roots` so only surviving nodes are inserted into
+/// [`HandleRegistry`], allowing handles for pruned nodes to drop immediately.
+///
+/// # Inputs
+/// - `node`: Root [`UiNode`] of the pruned subtree to traverse.
+/// - `temp_handles`: Map from temporary capture-time `ref_id` to its retained
+///   [`RetainedAxElement`].
+/// - `out`: Output vector receiving cloned handle bindings in pre-order.
 fn collect_handle_bindings(
     node: &UiNode,
     temp_handles: &HashMap<u32, RetainedAxElement>,
@@ -513,6 +706,50 @@ fn collect_handle_bindings(
     }
 }
 
+/// Recursively traverses a macOS `AXUIElementRef` subtree and builds a [`UiNode`] tree.
+///
+/// Performs the following steps for each element:
+/// 1. Returns `None` if `elem` is null or was already visited (cycle guard via
+///    `visited_ptrs`).
+/// 2. Sets `*truncated = true` and returns `None` if `depth > max_depth`,
+///    `*raw_visited >= max_nodes`, or elapsed time exceeds `budget_ms`.
+/// 3. Batch-fetches `14` Accessibility attributes (`AXRole`, `AXSubrole`, `AXTitle`,
+///    `AXDescription`, `AXIdentifier`, `AXValue`, `AXEnabled`, `AXFocused`,
+///    `AXSelected`, `AXPosition`, `AXSize`, `AXPlaceholderValue`,
+///    `AXVisibleChildren`, `AXChildren`) in a single Mach IPC call via
+///    `ax_copy_multi_attrs`.
+/// 4. Maps role/capabilities via `ax_map`, checks `is_sensitive_ax_field` (scrubbing
+///    values to `"[REDACTED]"` and setting [`Capabilities::PASSWORD`]), extracts bounds
+///    (marking zero-size nodes `OFFSCREEN`), and assigns a temporary `ref_id` and
+///    optional retained handle entry in `temp_handles`.
+/// 5. Populates `platform_meta` when `options.include_raw_meta` is `true`, tagging
+///    [`Role::Document`] as [`ContentProvenance::UntrustedContent`] and other roles as
+///    [`ContentProvenance::TrustedChrome`].
+/// 6. Recurses over `AXVisibleChildren` when present (falling back to `AXChildren`)
+///    until all children are visited or the node/time budget is exhausted.
+///
+/// # Inputs
+/// - `elem`: Raw `AXUIElementRef` to inspect.
+/// - `depth`: Current recursion depth (`0` at the application root).
+/// - `max_depth`: Maximum allowed recursion depth.
+/// - `max_nodes`: Maximum number of raw elements visited across the capture.
+/// - `start`: [`Instant`] recorded when snapshot capture began.
+/// - `budget_ms`: Total capture wall-clock time budget in milliseconds.
+/// - `options`: [`SnapshotOptions`] controlling metadata inclusion.
+/// - `raw_visited`: Mutable counter incremented for every newly visited element.
+/// - `truncated`: Set to `true` if depth, node, or time limits stop traversal early.
+/// - `visited_ptrs`: Set of raw element addresses used to break reference cycles.
+/// - `temp_handles`: Optional map retaining live `AXUIElementRef` handles keyed by
+///   temporary `ref_id`.
+/// - `next_temp_id`: Monotonic counter assigning temporary `ref_id` values during
+///   capture.
+///
+/// # Returns
+/// - `Some(UiNode)` containing the constructed node and its traversed children.
+/// - `None` if `elem` is null, already visited, or skipped due to budget/depth limits.
+///
+/// # Safety
+/// `elem` must be either null or a valid CoreFoundation `AXUIElementRef`.
 #[allow(clippy::too_many_arguments)]
 unsafe fn walk_ax_element(
     elem: AXUIElementRef,
@@ -700,6 +937,19 @@ unsafe fn walk_ax_element(
     Some(node)
 }
 
+/// Unpacks `AXPosition` (`CGPoint`) and `AXSize` (`CGSize`) `AXValue` wrappers into a
+/// logical-coordinate [`BoundingBox`].
+///
+/// Validates that both `AXValueGetValue` calls succeed and that width and height are
+/// non-negative (`>= 0.0`). Constructs the resulting box with a scale factor of `1.0`.
+///
+/// # Inputs
+/// - `pos_ref`: Optional [`CfRef`] wrapping an `AXValue` of type `kAXValueCGPointType`.
+/// - `size_ref`: Optional [`CfRef`] wrapping an `AXValue` of type `kAXValueCGSizeType`.
+///
+/// # Returns
+/// - `Some(BoundingBox)` on success with non-negative dimensions.
+/// - `None` if either reference is absent, unpacking fails, or dimensions are negative.
 fn extract_ax_bounds(pos_ref: Option<&CfRef>, size_ref: Option<&CfRef>) -> Option<BoundingBox> {
     let pos_cf = pos_ref?;
     let size_cf = size_ref?;
@@ -732,6 +982,30 @@ fn extract_ax_bounds(pos_ref: Option<&CfRef>, size_ref: Option<&CfRef>) -> Optio
     }
 }
 
+/// Converts a raw CoreFoundation `AXValue` payload into a normalized [`NodeValue`] and
+/// updates `caps` for toggle states.
+///
+/// Conversion priority:
+/// 1. **`CFString`**: Truncates to `MAX_FIELD_BYTES` via `truncate_utf8` and returns
+///    [`NodeValue::text`].
+/// 2. **`CFBoolean`**: Sets [`Capabilities::CHECKED`] when `true` and returns
+///    [`NodeValue::Toggle`] (`On` / `Off`).
+/// 3. **`CFNumber` (`f64`)**: For `CheckBox`, `Switch`, and `ToggleButton` roles, maps
+///    `0` to `Off`, `1` to `On` (adding `CHECKED`), and any other value to
+///    `Indeterminate` (adding `INDETERMINATE`). For all other roles, returns
+///    [`NodeValue::Range`] with default bounds `0.0..=100.0` and `step: None`.
+///
+/// # Inputs
+/// - `cf`: Raw borrowed `CFTypeRef` returned for the `"AXValue"` attribute.
+/// - `role`: Mapped canonical [`Role`] of the owning element.
+/// - `caps`: Mutable [`Capabilities`] bitflags updated when toggle state is detected.
+///
+/// # Returns
+/// - `Some(NodeValue)` if `cf` matches `CFString`, `CFBoolean`, or `CFNumber`.
+/// - `None` for any other CoreFoundation type or null pointer.
+///
+/// # Safety
+/// `cf` must be either null or a valid CoreFoundation object pointer.
 unsafe fn extract_ax_value(
     cf: CFTypeRef,
     role: Role,
@@ -775,7 +1049,20 @@ unsafe fn extract_ax_value(
     None
 }
 
-/// Resolves the topmost accessible element at physical screen coordinate `point` (SPEC §2.3).
+/// Resolves the topmost accessible element at physical screen coordinate `point`.
+///
+/// Creates a system-wide `AXUIElementRef`, calls `AXUIElementCopyElementAtPosition`
+/// at `(point.x, point.y)`, and batch-fetches `AXRole`, `AXSubrole`, and `AXTitle` on
+/// the hit element to build a minimal [`UiNode`].
+///
+/// # Inputs
+/// - `point`: Physical screen coordinate [`Point`] to test.
+///
+/// # Returns
+/// - `Ok(Some(UiNode))` containing the mapped [`Role`], empty capabilities, and
+///   optional title when an accessible element is found at `point`.
+/// - `Ok(None)` if creating the system-wide element fails, no element occupies `point`,
+///   or the hit-test returns a non-success `AXError`.
 pub fn mac_hit_test(point: Point) -> OptikosResult<Option<UiNode>> {
     let Some(sys) = CfRef::new(unsafe { AXUIElementCreateSystemWide() }) else {
         return Ok(None);
@@ -814,6 +1101,19 @@ pub fn mac_hit_test(point: Point) -> OptikosResult<Option<UiNode>> {
     Ok(Some(node))
 }
 
+/// Truncates `s` to at most `max_bytes` bytes without splitting a multi-byte UTF-8
+/// character.
+///
+/// Walks backward from `max_bytes` until `s.is_char_boundary(end)` holds before
+/// slicing.
+///
+/// # Inputs
+/// - `s`: Input UTF-8 string slice.
+/// - `max_bytes`: Maximum allowed byte length of the returned `String`.
+///
+/// # Returns
+/// - Owned `String` containing the full string if `s.len() <= max_bytes`, or the
+///   longest valid UTF-8 prefix fitting within `max_bytes`.
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_owned();

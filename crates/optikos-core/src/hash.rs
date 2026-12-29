@@ -1,3 +1,9 @@
+//! Deterministic 64-bit structural hashing and label normalization for [`UiNode`] trees.
+//!
+//! Uses `XXH3_64` with explicit field-delimiter tags and semantic landmark ancestor
+//! chains to assign stable cross-snapshot identities (`stable_hash`), enforcing per-snapshot
+//! uniqueness via deterministic collision salting.
+
 use std::collections::{HashMap, HashSet};
 
 use xxhash_rust::xxh3::Xxh3;
@@ -5,18 +11,34 @@ use xxhash_rust::xxh3::Xxh3;
 use crate::node::UiNode;
 use crate::role::Role;
 
-/// Field-delimiter tags preventing hash collisions across concatenated variable-length
-/// strings in canonical `XXH3_64` input tuples (SPEC §5.2.A).
+/// Domain-separation tag preceding the normalized process name in `XXH3_64` hash input.
 const TAG_PROCESS: u8 = 0x01;
+/// Domain-separation tag preceding each semantic landmark ancestor entry.
 const TAG_ANCESTOR: u8 = 0x02;
+/// Domain-separation tag preceding the node's semantic [`Role`] discriminant.
 const TAG_ROLE: u8 = 0x03;
+/// Domain-separation tag preceding the normalized platform `automation_id`, when present.
 const TAG_AUTOMATION_ID: u8 = 0x04;
+/// Domain-separation tag preceding the normalized non-volatile accessible `name`.
 const TAG_STATIC_NAME: u8 = 0x05;
+/// Domain-separation tag preceding the sibling signature occurrence ordinal.
 const TAG_SIBLING_ORDINAL: u8 = 0x06;
+/// Domain-separation tag used when salting a colliding base hash to guarantee uniqueness.
 const TAG_COLLISION_SALT: u8 = 0xFF;
 
-/// Normalizes an accessible label or process name for deterministic hashing by
-/// trimming outer whitespace and collapsing internal ASCII whitespace runs into single spaces.
+/// Normalizes an accessible label or process name for deterministic hashing by trimming
+/// outer whitespace and collapsing internal ASCII whitespace runs into single spaces.
+///
+/// Preallocates an output buffer sized to `input.len()` so normalization executes in a
+/// single pass. Non-ASCII characters are preserved verbatim; only ASCII whitespace
+/// triggers collapsing.
+///
+/// # Inputs
+/// - `input`: Raw label or process name slice to normalize.
+///
+/// # Returns
+/// - A new `String` with leading/trailing whitespace removed and internal ASCII
+///   whitespace runs collapsed to a single `' '`.
 #[must_use]
 pub fn normalize_label(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -37,9 +59,18 @@ pub fn normalize_label(input: &str) -> String {
     out
 }
 
-/// Assigns deterministic 64-bit `stable_hash` values across an entire post-pruning
-/// window subtree, enforcing 100% per-snapshot uniqueness via deterministic collision
-/// salting (SPEC §5.2).
+/// Assigns deterministic 64-bit `stable_hash` values across an entire post-pruning window
+/// subtree, enforcing per-snapshot uniqueness via deterministic collision salting.
+///
+/// Normalizes and lowercases `process_name` once, initializes an empty semantic landmark
+/// stack and pre-order index path, and delegates recursive traversal to
+/// [`assign_sibling_hashes`].
+///
+/// # Inputs
+/// - `roots`: Mutable slice of root [`UiNode`] entries to hash in place.
+/// - `process_name`: Owning OS process name scoped into every node's hash input.
+/// - `used_hashes`: Mutable [`HashSet`] tracking hashes already claimed in the current
+///   snapshot to prevent duplicate `stable_hash` assignments.
 pub fn assign_tree_hashes(
     roots: &mut [UiNode],
     process_name: &str,
@@ -58,6 +89,29 @@ pub fn assign_tree_hashes(
     );
 }
 
+/// Recursively assigns unique 64-bit `stable_hash` values to a slice of sibling
+/// [`UiNode`] entries and their descendants.
+///
+/// For each sibling in tree order:
+/// 1. Appends the sibling index to `pre_order_path`.
+/// 2. Extracts normalized `automation_id` and non-volatile `static_name` (omitting `name`
+///    when `node.role.has_volatile_name()` is `true` so dynamic text changes do not
+///    destabilize identity).
+/// 3. Computes a zero-based `ordinal` distinguishing identical
+///    `(Role, automation_id, static_name)` signatures under the same parent.
+/// 4. Hashes the canonical tuple via `compute_node_hash` and resolves any collisions
+///    against `used_hashes` via `resolve_collision`.
+/// 5. Pushes `(node.role, landmark_name)` onto `landmarks` before recursing only when
+///    `node.role.is_semantic_landmark()` is `true`, skipping anonymous wrapper containers
+///    so flattening preserves descendant hashes.
+///
+/// # Inputs
+/// - `nodes`: Mutable slice of sibling [`UiNode`] entries to hash.
+/// - `norm_process`: Pre-normalized, lowercase owning process name.
+/// - `landmarks`: Active stack of semantic ancestor `(Role, normalized_name)` pairs.
+/// - `pre_order_path`: Current tree path of sibling indices used for deterministic
+///   collision salting.
+/// - `used_hashes`: Set of 64-bit hashes already assigned within the current snapshot.
 fn assign_sibling_hashes(
     nodes: &mut [UiNode],
     norm_process: &str,
@@ -130,6 +184,32 @@ fn assign_sibling_hashes(
     }
 }
 
+/// Computes a deterministic 64-bit `XXH3_64` structural hash for a single node from its
+/// canonical identity tuple.
+///
+/// Feeds each component sequentially into an [`Xxh3`] hasher preceded by explicit
+/// single-byte domain-separation tags (`TAG_*`) and length prefixes via [`hash_str`] to
+/// prevent concatenation collisions:
+/// 1. `TAG_PROCESS`: Normalized lowercase owning process name.
+/// 2. `TAG_ANCESTOR`: Count of semantic landmarks followed by each `(role, name)` pair.
+/// 3. `TAG_ROLE`: Canonical role string from `role.as_str()`.
+/// 4. `TAG_AUTOMATION_ID`: Presence byte (`1`/`0`) and optional developer `automation_id`.
+/// 5. `TAG_STATIC_NAME`: Presence byte (`1`/`0`) and optional non-volatile label.
+/// 6. `TAG_SIBLING_ORDINAL`: Little-endian `u32` disambiguating identical sibling
+///    signatures under the same parent.
+///
+/// # Inputs
+/// - `norm_process`: Pre-normalized, lowercase owning OS process name.
+/// - `landmarks`: Active stack of semantic ancestor `(Role, normalized_name)` pairs.
+/// - `role`: Canonical [`Role`] of the node.
+/// - `automation_id`: Optional normalized platform automation identifier.
+/// - `static_name`: Optional normalized non-volatile accessible name (`None` for roles
+///   whose names change dynamically).
+/// - `ordinal`: Zero-based occurrence count among siblings sharing the same
+///   `(role, automation_id, static_name)` signature.
+///
+/// # Returns
+/// - The raw 64-bit `XXH3_64` digest before collision salting.
 fn compute_node_hash(
     norm_process: &str,
     landmarks: &[(Role, String)],
@@ -181,6 +261,22 @@ fn compute_node_hash(
     hasher.digest()
 }
 
+/// Guarantees per-snapshot uniqueness for a candidate `base_hash` by deterministic
+/// collision salting.
+///
+/// Attempts to insert `base_hash` directly into `used_hashes`. When it is already
+/// claimed, iteratively hashes `TAG_COLLISION_SALT`, `base_hash`, the length-prefixed
+/// `pre_order_path` indices, and an incrementing `u32` counter until an unused 64-bit
+/// digest is found and inserted.
+///
+/// # Inputs
+/// - `base_hash`: Initial 64-bit digest produced by [`compute_node_hash`].
+/// - `pre_order_path`: Current sibling-index path from the tree root to the node.
+/// - `used_hashes`: Mutable [`HashSet`] tracking all hashes already assigned in the
+///   current snapshot.
+///
+/// # Returns
+/// - A 64-bit hash guaranteed to be newly inserted into `used_hashes`.
 fn resolve_collision(
     base_hash: u64,
     pre_order_path: &[usize],
@@ -209,18 +305,39 @@ fn resolve_collision(
     }
 }
 
+/// Feeds a UTF-8 string slice into an [`Xxh3`] hasher with a 4-byte little-endian length
+/// prefix.
+///
+/// Writing the byte length before the raw bytes prevents boundary-ambiguity collisions
+/// when multiple variable-length strings are hashed consecutively (for example, `"ab" + "c"`
+/// versus `"a" + "bc"`).
+///
+/// # Inputs
+/// - `hasher`: Mutable [`Xxh3`] streaming hasher to update.
+/// - `value`: String slice whose byte length and UTF-8 bytes are appended to the hash.
 #[inline]
 fn hash_str(hasher: &mut Xxh3, value: &str) {
     hasher.update(&(value.len() as u32).to_le_bytes());
     hasher.update(value.as_bytes());
 }
 
+/// Unit tests verifying [`assign_tree_hashes`] invariance across anonymous wrappers,
+/// whitespace/casing normalization, volatile text edits, and identical sibling
+/// disambiguation.
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::capabilities::Capabilities;
     use crate::node::NodeValue;
 
+    /// Verifies that `stable_hash` remains identical across process-name casing differences,
+    /// outer whitespace padding, anonymous wrapper insertion (`Group`/`Pane`), and volatile
+    /// `TextField` value edits.
+    ///
+    /// Compares two trees under `"Code.exe"` and `"code.exe"`: Tree A places `"Save"` and
+    /// `TextField` directly under `"Editor"`, while Tree B nests `"  Save  "` and the edited
+    /// `TextField` inside `Group -> Pane`. Asserts both the buttons and the text fields
+    /// produce matching `stable_hash` values.
     #[test]
     fn hash_is_invariant_across_anonymous_wrappers_and_text_edits() {
         // Tree A: Window -> Button("Save") + TextField(name="alice")
@@ -264,6 +381,11 @@ mod tests {
         assert_eq!(hash_input_a, hash_input_b);
     }
 
+    /// Verifies that identical sibling controls under the same parent receive distinct
+    /// `stable_hash` values via sibling ordinal disambiguation.
+    ///
+    /// Hashes a window containing two clickable `"Delete"` buttons and asserts their
+    /// assigned hashes differ and that `used_hashes` contains all `3` unique entries.
     #[test]
     fn identical_siblings_receive_distinct_hashes() {
         let mut win = UiNode::new(Role::Window, Capabilities::empty());

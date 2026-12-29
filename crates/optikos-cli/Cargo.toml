@@ -1,3 +1,4 @@
+# Optikos CLI crate manifest providing the standalone `optikos` executable and MCP stdio server.
 [package]
 name = "optikos-cli"
 version.workspace = true
@@ -6,21 +7,33 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 
+# Binary target producing the `optikos` command-line interface executable.
 [[bin]]
 name = "optikos"
 path = "src/main.rs"
 
+# Platform-agnostic dependencies shared across all target operating systems.
 [dependencies]
+# Core Optikos perception, actuation, and serialization types.
 optikos-core = { path = "../optikos-core" }
+# Serialization framework for structured CLI arguments and output models.
 serde.workspace = true
+# JSON encoding and decoding for CLI output and MCP protocol messages.
 serde_json.workspace = true
+# Async runtime driving stdio transport, timers, and concurrent command execution.
 tokio.workspace = true
 
+# Windows-specific UI Automation backend.
 [target.'cfg(windows)'.dependencies]
+# Win32 UI Automation and input injection implementation for Windows hosts.
 optikos-win = { path = "../optikos-win" }
 
+# Linux-specific AT-SPI2 / X11 backend.
 [target.'cfg(target_os = "linux")'.dependencies]
+# D-Bus AT-SPI2 and X11/XTEST accessibility and input implementation for Linux hosts.
 optikos-linux = { path = "../optikos-linux" }
 
+# macOS-specific Accessibility API backend.
 [target.'cfg(target_os = "macos")'.dependencies]
+# Native AXUIElement accessibility and input implementation for macOS hosts.
 optikos-mac = { path = "../optikos-mac" }

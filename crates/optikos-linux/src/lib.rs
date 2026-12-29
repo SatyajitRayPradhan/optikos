@@ -1,5 +1,10 @@
 //! `optikos-linux` — Linux AT-SPI2 D-Bus accessibility perception and X11/Wayland
-//! actuation backend implementing [`optikos_core::driver::PlatformDriver`] (SPEC §10.2).
+//! actuation backend implementing [`optikos_core::driver::PlatformDriver`].
+//!
+//! Combines AT-SPI2 tree traversal and semantic actions (`dbus_atspi`), display/session
+//! topology detection (`display`), event streaming (`events`), X11/Wayland input synthesis
+//! (`input`), XDG Desktop Portal diagnostics (`portal`), and canonical role mapping
+//! (`role_map`).
 
 pub mod dbus_atspi;
 pub mod display;
@@ -46,26 +51,46 @@ use input::{
 };
 use portal::probe_wayland_portals;
 
+/// Internal mutable state held behind a [`Mutex`] inside [`LinuxDriver`].
 struct LinuxDriverState {
+    /// Monotonic counter assigned to each captured snapshot.
     next_snapshot_id: u64,
+    /// Detected active display server session (`X11`, `Wayland`, or headless).
     session: SessionKind,
+    /// Cache mapping ephemeral `@ref` IDs and `#stable_hash` values to captured metadata.
     registry: HandleRegistry,
+    /// Live AT-SPI2 D-Bus object references indexed by node `stable_hash`.
     live_handles: HashMap<u64, AtspiObjectRef>,
+    /// Active process-level access-control and redaction policy.
     policy: AccessControlPolicy,
+    /// Stateful runtime rate-limiter, loop breaker, and emergency kill-switch guard.
     guard: ExecutionGuard,
+    /// Configuration snapshot backing `guard`.
     guard_policy: ExecutionGuardPolicy,
+    /// Optional host callback invoked prior to destructive actions.
     confirmation_hook: Option<Box<dyn ConfirmationHook>>,
 }
 
 /// Native Linux accessibility driver backed by AT-SPI2 D-Bus (`zbus`) and X11/Wayland
-/// input synthesis (`x11rb` `XTEST` / EWMH / XDG portal diagnostics, SPEC §10.2).
+/// input synthesis (`x11rb` `XTEST` / EWMH / XDG portal diagnostics).
 pub struct LinuxDriver {
+    /// Synchronized driver state shared across perception and actuation calls.
     state: Mutex<LinuxDriverState>,
 }
 
 impl LinuxDriver {
-    /// Initializes a new `LinuxDriver`, detecting the active display server (`X11` vs.
+    /// Initializes a new [`LinuxDriver`], detecting the active display server (`X11` vs.
     /// `Wayland`) and verifying AT-SPI2 accessibility bus availability on Linux.
+    ///
+    /// On Linux targets, calls `probe_and_enable_atspi()` and returns
+    /// [`OptikosError::AccessibilityPermissionDenied`] with remediation guidance if the
+    /// accessibility bus cannot be reached or enabled.
+    ///
+    /// # Returns
+    /// - `Ok(LinuxDriver)` initialized with default access-control and execution-guard
+    ///   policies.
+    /// - `Err(OptikosError::AccessibilityPermissionDenied)` on Linux when AT-SPI2 is
+    ///   unavailable.
     pub fn new() -> OptikosResult<Self> {
         let session = SessionKind::detect();
 
@@ -91,29 +116,71 @@ impl LinuxDriver {
         })
     }
 
-    /// Overrides the `AccessControlPolicy` enforced during perception and actuation.
+    /// Overrides the [`AccessControlPolicy`] enforced during perception and actuation.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`LinuxDriver`] instance.
+    /// - `policy`: New [`AccessControlPolicy`] to install.
     pub fn set_access_policy(&self, policy: AccessControlPolicy) {
         self.lock_state().policy = policy;
     }
 
-    /// Overrides the `ExecutionGuardPolicy` governing rate limits, loop detection, and audit logs.
+    /// Overrides the [`ExecutionGuardPolicy`] governing rate limits, loop detection, corner
+    /// abort, and audit logs, resetting the internal [`ExecutionGuard`] with the new policy.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`LinuxDriver`] instance.
+    /// - `policy`: New [`ExecutionGuardPolicy`] to apply.
     pub fn set_guard_policy(&self, policy: ExecutionGuardPolicy) {
         let mut guard = self.lock_state();
         guard.guard = ExecutionGuard::new(policy.clone());
         guard.guard_policy = policy;
     }
 
-    /// Registers an optional `ConfirmationHook` for destructive action gating (SPEC §8.3.B).
+    /// Registers or clears the optional [`ConfirmationHook`] used for destructive action
+    /// gating.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`LinuxDriver`] instance.
+    /// - `hook`: `Some(Box<dyn ConfirmationHook>)` to install, or `None` to clear.
     pub fn set_confirmation_hook(&self, hook: Option<Box<dyn ConfirmationHook>>) {
         self.lock_state().confirmation_hook = hook;
     }
 
+    /// Acquires the internal `LinuxDriverState` mutex, recovering gracefully from a poisoned
+    /// lock via `PoisonError::into_inner`.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`LinuxDriver`] instance.
+    ///
+    /// # Returns
+    /// - A `MutexGuard` granting exclusive access to [`LinuxDriverState`].
     fn lock_state(&self) -> MutexGuard<'_, LinuxDriverState> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Waits for UI stability after an actuation according to the requested [`SettlePolicy`].
+    ///
+    /// Supports:
+    /// - `None`: Returns immediately.
+    /// - `FixedDelay(ms)`: Sleeps for `ms` clamped to `1..=2_000`.
+    /// - `UntilTreeQuiet`: Subscribes to AT-SPI2 window/structure/property events and loops
+    ///   until no event arrives within `quiet_window_ms` (`10..=500`) or `max_wait_ms`
+    ///   (`20..=5_000`) elapses. Falls back to sleeping `quiet_window_ms` if event
+    ///   subscription fails.
+    /// - `VerifyCondition`: Polls `ActiveWindow` snapshots every `25 ms` until `condition`
+    ///   matches at least one node or `timeout_ms` (`50..=10_000`) expires.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`LinuxDriver`] instance.
+    /// - `settle`: [`SettlePolicy`] controlling post-action wait behavior.
+    ///
+    /// # Returns
+    /// - `Ok(())` once the settle condition is satisfied.
+    /// - `Err(OptikosError::PostConditionTimeout)` if `VerifyCondition` expires before
+    ///   matching.
     fn settle_after_action(&self, settle: &SettlePolicy) -> OptikosResult<()> {
         match settle {
             SettlePolicy::None => Ok(()),
@@ -174,10 +241,35 @@ impl LinuxDriver {
 }
 
 impl PlatformDriver for LinuxDriver {
+    /// Returns the static platform identifier `"linux"`.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`LinuxDriver`] instance.
+    ///
+    /// # Returns
+    /// - `"linux"`.
     fn platform_name(&self) -> &'static str {
         "linux"
     }
 
+    /// Probes AT-SPI2 D-Bus connectivity, active display topology, and input-synthesis
+    /// availability for the detected Linux session (`X11`, `Wayland`, or `Headless`).
+    ///
+    /// Always queries displays and attempts `probe_and_enable_atspi()`. Then checks
+    /// `is_hardware_input_available(session)` and appends session-specific diagnostics:
+    /// - **X11**: Reports whether the `XTEST` extension is active.
+    /// - **Wayland**: Probes XDG Desktop Portals (`RemoteDesktop` and `InputCapture`) via
+    ///   `probe_wayland_portals()`, updating `input_injection_available` to
+    ///   `portal.remote_desktop_available` when either portal is present, or noting that global
+    ///   coordinate injection is restricted by the compositor.
+    /// - **Headless**: Notes that neither `DISPLAY` nor `WAYLAND_DISPLAY` is set.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`LinuxDriver`] instance.
+    ///
+    /// # Returns
+    /// - `Ok(PermissionReport)` populated with `platform: "linux"`, permission flags,
+    ///   display geometry, and human-readable diagnostic messages.
     fn check_permissions(&self) -> OptikosResult<PermissionReport> {
         let session = self.lock_state().session;
         let displays = query_displays(session);
@@ -235,6 +327,32 @@ impl PlatformDriver for LinuxDriver {
         })
     }
 
+    /// Captures a sanitized, pruned, numbered, and deterministically hashed [`UiSnapshot`]
+    /// from the Linux AT-SPI2 accessibility tree.
+    ///
+    /// Clamps `options` via [`SnapshotOptions::clamped`], optionally resolves a live
+    /// `AtspiObjectRef` anchor when `scope` is [`CaptureScope::SubtreeRoot`], then executes
+    /// the full perception pipeline:
+    /// 1. Queries active display topology and calls `capture_atspi_trees`.
+    /// 2. Runs [`sanitize_and_redact_tree`] to enforce byte ceilings, provenance tags, and
+    ///    credential redaction.
+    /// 3. Runs [`prune_and_number_roots`] to flatten noise wrappers and assign pre-order
+    ///    `@ref` IDs (`1..=N`).
+    /// 4. Assigns deterministic 64-bit `stable_hash` fingerprints via `assign_tree_hashes` and
+    ///    binds them to live D-Bus handles via `bind_hashes_to_handles`.
+    /// 5. Allocates the next monotonic `snapshot_id`, records elapsed wall-clock latency, and
+    ///    inserts the snapshot and live handles into internal driver state.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`LinuxDriver`] instance.
+    /// - `scope`: [`CaptureScope`] restricting which windows or subtree to traverse.
+    /// - `options`: [`SnapshotOptions`] specifying budgets and filtering flags.
+    ///
+    /// # Returns
+    /// - `Ok(UiSnapshot)` containing the complete semantic snapshot and telemetry stats.
+    /// - `Err(OptikosError::InvalidArgument)` if `SubtreeRoot` omits both `ref_id` and
+    ///   `stable_hash`.
+    /// - `Err(OptikosError)` propagated from anchor resolution or AT-SPI2 tree capture.
     fn capture_snapshot(
         &self,
         scope: &CaptureScope,
@@ -312,6 +430,18 @@ impl PlatformDriver for LinuxDriver {
         Ok(snapshot)
     }
 
+    /// Captures a fresh snapshot for `scope` and returns cloned [`UiNode`] entries matching
+    /// the declarative [`SelectorQuery`].
+    ///
+    /// # Inputs
+    /// - `&self`: The [`LinuxDriver`] instance.
+    /// - `scope`: [`CaptureScope`] to capture before evaluating the selector.
+    /// - `query`: Compiled [`SelectorQuery`] to evaluate against the captured snapshot.
+    /// - `options`: [`SnapshotOptions`] controlling capture budgets and filtering.
+    ///
+    /// # Returns
+    /// - `Ok(Vec<UiNode>)` containing matched node clones in pre-order (possibly empty).
+    /// - `Err(OptikosError)` propagated from [`LinuxDriver::capture_snapshot`].
     fn query_nodes(
         &self,
         scope: &CaptureScope,
@@ -322,6 +452,37 @@ impl PlatformDriver for LinuxDriver {
         Ok(query.evaluate(&snapshot).into_iter().cloned().collect())
     }
 
+    /// Validates policy and runtime guards, resolves the action target, dispatches the
+    /// action via AT-SPI2 semantic calls or X11/Wayland input synthesis, and waits for UI
+    /// stability according to `options.settle`.
+    ///
+    /// For **global (targetless) actions**, enforces `guard.check_and_record(verb, 0)`,
+    /// dispatches via `dispatch_global_action`, settles, and returns
+    /// [`ExecutionStatus::ExecutedHardwareFallback`].
+    ///
+    /// For **targeted actions**:
+    /// 1. Checks [`AccessControlPolicy::check_actuation`] on the primary window's process.
+    /// 2. Resolves `target` from `HandleRegistry`, retrying once after a fresh
+    ///    `ActiveWindow` capture if a `Query` or `StableHash` target is not yet cached.
+    /// 3. Rejects disabled controls and text mutations on read-only controls with
+    ///    [`OptikosError::InvalidControlState`].
+    /// 4. Enforces `guard.check_and_record`, invokes the optional [`ConfirmationHook`] for
+    ///    destructive labels when enabled, and scrolls offscreen targets into view when
+    ///    `options.auto_scroll_into_view` is `true`.
+    /// 5. Resolves any `DragAndDrop` destination, dispatches via `dispatch_targeted_action`,
+    ///    settles, and appends an audit log entry if `audit_log_path` is configured.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`LinuxDriver`] instance.
+    /// - `action`: The [`Action`] to execute.
+    /// - `options`: [`ActionOptions`] controlling snapshot guards, scrolling, settlement,
+    ///   and fallback behavior.
+    ///
+    /// # Returns
+    /// - `Ok(ActionOutcome)` reporting execution status, resolved target info, and elapsed
+    ///   time in milliseconds.
+    /// - `Err(OptikosError)` if policy, guard, target resolution, control-state, confirmation,
+    ///   dispatch, or post-condition verification fails.
     fn execute_action(
         &self,
         action: &Action,
@@ -483,22 +644,64 @@ impl PlatformDriver for LinuxDriver {
         })
     }
 
+    /// Queries the AT-SPI2 accessibility tree for the deepest visible [`UiNode`] located at
+    /// the physical screen coordinate `point`.
+    ///
+    /// Reads the active [`SessionKind`], retrieves current monitor geometry via
+    /// `query_displays`, and delegates to `atspi_hit_test`.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`LinuxDriver`] instance.
+    /// - `point`: Physical screen coordinate [`Point`] to hit-test.
+    ///
+    /// # Returns
+    /// - `Ok(Some(UiNode))` when an accessible element occupies `point`, or `Ok(None)` if
+    ///   none matches.
+    /// - `Err(OptikosError)` if AT-SPI2 hit-testing fails.
     fn hit_test(&self, point: Point) -> OptikosResult<Option<UiNode>> {
         let session = self.lock_state().session;
         let displays = query_displays(session);
         atspi_hit_test(point, &displays)
     }
 
+    /// Opens an AT-SPI2 D-Bus accessibility event stream filtered by `filter`.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`LinuxDriver`] instance.
+    /// - `filter`: [`EventFilter`] selecting focus, window, structure, property, or
+    ///   live-region notifications.
+    ///
+    /// # Returns
+    /// - `Ok(EventStream)` receiving matching accessibility events.
+    /// - `Err(OptikosError)` if D-Bus signal subscription fails.
     fn subscribe_events(&self, filter: EventFilter) -> OptikosResult<EventStream> {
         subscribe_atspi_events(filter)
     }
 
+    /// Clears all cached snapshots in `HandleRegistry` and drops all stored live AT-SPI2
+    /// object references (`live_handles`).
+    ///
+    /// # Inputs
+    /// - `&self`: The [`LinuxDriver`] instance.
     fn clear_cache(&self) {
         let mut guard = self.lock_state();
         guard.registry.clear();
         guard.live_handles.clear();
     }
 
+    /// Resolves a [`NodeTarget`] against the latest cached snapshot without triggering a new
+    /// AT-SPI2 capture.
+    ///
+    /// Uses `allow_first_match = true` and no expected snapshot ID constraint.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`LinuxDriver`] instance.
+    /// - `target`: [`NodeTarget`] (`@ref`, `#stable_hash`, or [`SelectorQuery`]) to look up.
+    ///
+    /// # Returns
+    /// - `Ok(Some(UiNode))` if the target is found in the cache.
+    /// - `Ok(None)` if [`OptikosError::ElementNotFound`] occurs.
+    /// - `Err(OptikosError)` for any other resolution error.
     fn resolve_target(&self, target: &NodeTarget) -> OptikosResult<Option<UiNode>> {
         let guard = self.lock_state();
         match guard.registry.resolve_target(target, None, true) {
@@ -509,6 +712,22 @@ impl PlatformDriver for LinuxDriver {
     }
 }
 
+/// Dispatches targetless (global) pointer, keyboard, scroll, and window-management
+/// actions through the Linux `input` backend.
+///
+/// Supports `MouseMove`, `MouseClickAt`, `Scroll`, `KeyPress`, `KeyCombo`, `KeyDown`,
+/// `KeyUp`, `ActivateWindow`, `MinimizeWindow`, `MaximizeWindow`, `RestoreWindow`, and
+/// `CloseWindow`.
+///
+/// # Inputs
+/// - `session`: Active [`SessionKind`] (`X11`, `Wayland`, or `Headless`).
+/// - `action`: Global [`Action`] variant to execute.
+/// - `options`: [`ActionOptions`] supplying cursor-restoration behavior.
+///
+/// # Returns
+/// - `Ok(())` when the input or window-management command succeeds.
+/// - `Err(OptikosError::InvalidArgument)` if `action` requires a [`NodeTarget`].
+/// - `Err(OptikosError)` propagated from the `input` backend on failure.
 fn dispatch_global_action(
     session: SessionKind,
     action: &Action,
@@ -542,6 +761,36 @@ fn dispatch_global_action(
     }
 }
 
+/// Dispatches a targeted [`Action`] against a resolved [`UiNode`], preferring semantic
+/// AT-SPI2 D-Bus interfaces and falling back to X11/Wayland hardware input synthesis when
+/// permitted by `options`.
+///
+/// Enforces key safety and state invariants:
+/// - **Idempotent state checks**: `Toggle`, `Select`, `Expand`, and `Collapse` return
+///   [`ExecutionStatus::NoOpAlreadyInTargetState`] when the node already matches the
+///   requested state.
+/// - **Password protection**: `SetText` wraps password payloads in [`ZeroizingSecret`]
+///   and rejects [`TextEntryMode::ClipboardPaste`] on `Capabilities::PASSWORD` fields
+///   with [`OptikosError::ActionBlockedByPolicy`].
+/// - **Fallback gating**: `Click` and `SetText` honor `options.semantic_only` and
+///   `options.force_hardware`.
+/// - **Delegation**: `AppendText` and `ClearText` delegate to `SetText` with
+///   `clear_first: false` and `clear_first: true` respectively.
+///
+/// # Inputs
+/// - `session`: Active [`SessionKind`].
+/// - `resolved`: Target [`UiNode`] resolved from the snapshot registry.
+/// - `drag_dest`: Optional resolved destination [`UiNode`] required for `DragAndDrop`.
+/// - `live_obj`: Optional live `AtspiObjectRef` D-Bus handle for semantic calls.
+/// - `action`: Targeted [`Action`] variant to execute.
+/// - `options`: [`ActionOptions`] controlling fallback, semantic-only mode, cursor
+///   restoration, and typing delay.
+///
+/// # Returns
+/// - `Ok(ExecutionStatus)` indicating `ExecutedSemantic`, `ExecutedHardwareFallback`, or
+///   `NoOpAlreadyInTargetState`.
+/// - `Err(OptikosError)` if policy checks, semantic-only requirements, bounds lookup, or
+///   backend calls fail.
 fn dispatch_targeted_action(
     session: SessionKind,
     resolved: &UiNode,
@@ -835,6 +1084,19 @@ fn dispatch_targeted_action(
     }
 }
 
+/// Returns the center [`Point`] of `node.bounds` after verifying the node is on-screen
+/// and has non-empty dimensions.
+///
+/// Rejects nodes with missing bounds, empty bounds, or the [`Capabilities::OFFSCREEN`]
+/// flag so hardware pointer fallbacks do not click stale or clipped coordinates.
+///
+/// # Inputs
+/// - `node`: Borrowed [`UiNode`] whose bounding box center is required.
+///
+/// # Returns
+/// - `Ok(Point)` at the center of `node.bounds`.
+/// - `Err(OptikosError::TargetOffscreen)` if bounds are absent, empty, or marked
+///   offscreen.
 fn require_bounds_center(node: &UiNode) -> OptikosResult<Point> {
     let Some(bounds) = &node.bounds else {
         return Err(OptikosError::TargetOffscreen {
@@ -849,18 +1111,30 @@ fn require_bounds_center(node: &UiNode) -> OptikosResult<Point> {
     Ok(bounds.center())
 }
 
+/// Returns the current Unix epoch timestamp in milliseconds.
+///
+/// Falls back to `0` if the system clock precedes `UNIX_EPOCH`, and saturates to
+/// `u64::MAX` on integer conversion overflow.
+///
+/// # Returns
+/// - Current wall-clock time in milliseconds since the Unix epoch (`u64`).
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+/// Unit tests verifying AT-SPI2 role/redaction mapping metadata and non-Linux host
+/// guard behavior for [`LinuxDriver`].
 #[cfg(test)]
 mod tests {
     use super::*;
     use optikos_core::node::REDACTED_VALUE;
     use optikos_core::role::Role;
 
+    /// Verifies the shared [`REDACTED_VALUE`] sentinel string (`"[REDACTED]"`) and confirms
+    /// that AT-SPI2 password-text role ID `40` maps to [`Role::TextField`] with
+    /// [`Capabilities::PASSWORD`] set.
     #[test]
     fn linux_driver_platform_metadata_and_redaction_sentinel() {
         assert_eq!(REDACTED_VALUE, "[REDACTED]");
@@ -869,6 +1143,9 @@ mod tests {
         assert!(caps.contains(Capabilities::PASSWORD));
     }
 
+    /// Verifies that on non-Linux hosts [`LinuxDriver::new`] succeeds, reports `"linux"` as
+    /// its platform name, and returns `accessibility_granted: false` from
+    /// [`LinuxDriver::check_permissions`].
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn non_linux_host_reports_expected_platform_guard() {

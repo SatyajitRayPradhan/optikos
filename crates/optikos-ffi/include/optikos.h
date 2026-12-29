@@ -13,43 +13,86 @@
 #include <stdlib.h>
 
 /**
- * Current C-ABI version returned by `optikos_abi_version()` (SPEC §9.2.A).
+ * Current C-ABI version returned by `optikos_abi_version()`.
  */
 #define OPTIKOS_ABI_VERSION 1
 
 /**
- * Capability flags returned by `optikos_capabilities_flags()` (SPEC §9.2.A).
+ * Capability bitflag indicating UI tree perception/snapshot support.
  */
 #define OPTIKOS_CAP_PERCEPTION (1 << 0)
 
+/**
+ * Capability bitflag indicating UI control actuation support.
+ */
 #define OPTIKOS_CAP_ACTUATION (1 << 1)
 
+/**
+ * Capability bitflag indicating coordinate hit-testing support.
+ */
 #define OPTIKOS_CAP_HIT_TEST (1 << 2)
 
+/**
+ * Capability bitflag indicating OS accessibility event subscription support.
+ */
 #define OPTIKOS_CAP_EVENTS (1 << 3)
 
+/**
+ * Capability bitflag indicating JSON configuration support.
+ */
 #define OPTIKOS_CAP_CONFIG_JSON (1 << 4)
 
+/**
+ * Capability bitflag indicating binary (`OPTK`) wire-format output support.
+ */
 #define OPTIKOS_CAP_BINARY_OPTK (1 << 5)
 
 /**
- * Numeric status code returned by all `optikos-ffi` C-ABI functions (SPEC §9.2.B).
+ * Numeric status code returned by `optikos-ffi` C-ABI functions.
  *
- * Mirrors `OptikosError::status_code()` so C/Python/JVM callers share identical exit/error codes.
+ * Mirrors `OptikosError::status_code()` so C, Python, and JVM callers share consistent
+ * exit and error codes across the FFI boundary.
  */
 enum OptikosStatus
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
   : int32_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
+    /**
+     * Operation completed successfully.
+     */
     OPTIKOS_STATUS_OK = 0,
+    /**
+     * Caller supplied a null pointer, invalid UTF-8, or malformed argument.
+     */
     OPTIKOS_STATUS_INVALID_ARGUMENT = 2,
+    /**
+     * Target UI element could not be located or matched multiple candidates ambiguously.
+     */
     OPTIKOS_STATUS_TARGET_NOT_FOUND_OR_AMBIGUOUS = 3,
+    /**
+     * Target control is disabled, read-only, collapsed, or occluded.
+     */
     OPTIKOS_STATUS_INVALID_CONTROL_STATE_OR_OCCLUDED = 4,
+    /**
+     * Action or capture was blocked by OS permissions or security policy.
+     */
     OPTIKOS_STATUS_POLICY_OR_PERMISSION_DENIED = 5,
+    /**
+     * Operation exceeded its configured timeout.
+     */
     OPTIKOS_STATUS_TIMEOUT = 6,
+    /**
+     * Requested operation is not supported on the current operating system.
+     */
     OPTIKOS_STATUS_UNSUPPORTED_ON_PLATFORM = 7,
+    /**
+     * Unclassified internal runtime or driver error.
+     */
     OPTIKOS_STATUS_INTERNAL_ERROR = 10,
+    /**
+     * A Rust panic was caught at the FFI boundary before unwinding into foreign code.
+     */
     OPTIKOS_STATUS_INTERNAL_PANIC = 11,
 };
 #ifndef __cplusplus
@@ -61,21 +104,47 @@ typedef int32_t OptikosStatus;
 #endif // __cplusplus
 
 /**
- * Read-only borrowed byte slice passed from host to Optikos across C-ABI (SPEC §9.2.B).
+ * Read-only borrowed byte slice passed from host to `optikos` across the C ABI.
+ *
+ * # Fields
+ * - `ptr`: Pointer to the start of the byte buffer (may be null when `len == 0`).
+ * - `len`: Number of bytes referenced by `ptr`.
  */
 typedef struct OptikosSlice {
+    /**
+     * Pointer to the start of the borrowed byte buffer.
+     */
     const uint8_t *ptr;
+    /**
+     * Length of the borrowed byte buffer in bytes.
+     */
     uintptr_t len;
 } OptikosSlice;
 
 /**
- * Heap-allocated output buffer owned by Rust and handed to host for zero-copy reading (SPEC §9.2.B).
+ * Heap-allocated output buffer owned by Rust and handed to host callers for zero-copy reading.
  *
- * Must be released by calling `optikos_buffer_free`.
+ * Must be released by calling `optikos_buffer_free` so the underlying `Vec<u8>` allocation
+ * is dropped using the same allocator that created it.
+ *
+ * # Fields
+ * - `ptr`: Mutable pointer to the allocated byte buffer (null when empty).
+ * - `len`: Number of initialized bytes in the buffer.
+ * - `cap`: Total allocated capacity of the buffer in bytes.
+ * - `format`: Wire format tag (`0` = CompactDsl, `1` = Json, `2` = JsonPretty, `3` = Binary `OPTK`).
  */
 typedef struct OptikosBuffer {
+    /**
+     * Pointer to the Rust-owned heap allocation.
+     */
     uint8_t *ptr;
+    /**
+     * Number of valid bytes stored in the buffer.
+     */
     uintptr_t len;
+    /**
+     * Allocated capacity of the underlying `Vec<u8>` in bytes.
+     */
     uintptr_t cap;
     /**
      * Wire format tag: `0` = CompactDsl, `1` = Json, `2` = JsonPretty, `3` = Binary (`OPTK`).
@@ -84,17 +153,17 @@ typedef struct OptikosBuffer {
 } OptikosBuffer;
 
 /**
- * Opaque engine session handle exposed to C-ABI hosts (`OptikosEngine*`, SPEC §9.2.A).
+ * Opaque engine session handle exposed to C-ABI hosts (`OptikosEngine*`).
  */
 typedef struct OptikosEngine {
     void *inner;
 } OptikosEngine;
 
 /**
- * C-ABI callback invoked on a background thread when an `UiEvent` is emitted.
+ * C-ABI callback invoked on a background thread when a `UiEvent` is emitted.
  *
- * `event_json` is only valid for the duration of the callback invocation; callers
- * that need to retain the payload must copy it.
+ * The `event_json` slice is only valid for the duration of the callback invocation; callers
+ * that need to retain the payload must copy it before returning.
  */
 typedef void (*OptikosEventCallback)(void *ctx, struct OptikosSlice event_json);
 
@@ -112,54 +181,147 @@ extern "C" {
 #endif // __cplusplus
 
 /**
- * Returns the static null-terminated `optikos-core` version string (`"0.1.0\0"`).
+ * Returns a static, null-terminated UTF-8 C string containing the `optikos-ffi` crate
+ * version (from `CARGO_PKG_VERSION`).
+ *
+ * # Returns
+ * - A non-null `*const c_char` pointing to static storage; callers must not free it.
  */
 const char *optikos_version(void);
 
 /**
- * Returns the numeric C-ABI version (`OPTIKOS_ABI_VERSION`, SPEC §9.2.A).
+ * Returns the numeric C-ABI version (`OPTIKOS_ABI_VERSION`).
+ *
+ * # Returns
+ * - A `u32` identifying the exported binary interface version.
  */
 uint32_t optikos_abi_version(void);
 
 /**
- * Returns the bitmask of supported C-ABI capabilities (`OPTIKOS_CAP_*`, SPEC §9.2.A).
+ * Returns the bitmask of supported C-ABI capabilities (`OPTIKOS_CAP_*`).
+ *
+ * Advertises perception, actuation, hit-testing, event subscriptions, JSON configuration,
+ * and binary (`OPTK`) output support.
+ *
+ * # Returns
+ * - A `u64` bitmask combining the supported `OPTIKOS_CAP_*` flags.
  */
 uint64_t optikos_capabilities_flags(void);
 
 /**
- * Returns the thread-local diagnostic message from the most recent failed FFI call.
+ * Returns the thread-local diagnostic message from the most recent failed FFI call on the
+ * calling thread.
+ *
+ * The returned [`OptikosSlice`] borrows thread-local storage and remains valid only until
+ * the next `optikos_*` FFI call on the same thread.
+ *
+ * # Returns
+ * - An [`OptikosSlice`] pointing to the UTF-8 error string, or an empty null slice if no
+ *   error is recorded.
  */
 struct OptikosSlice optikos_last_error(void);
 
 /**
- * Frees a heap-allocated `OptikosBuffer` returned by Optikos (SPEC §9.2.A).
+ * Frees a heap-allocated [`OptikosBuffer`] returned by `optikos`.
+ *
+ * Reconstructs and drops the underlying `Vec<u8>` allocation when `ptr` is non-null and
+ * `cap > 0`, then zeroes `ptr`, `len`, and `cap` on `buf`. Passing a null `buf` pointer is
+ * a safe no-op.
+ *
+ * # Inputs
+ * - `buf`: Mutable pointer to the [`OptikosBuffer`] to release.
+ *
+ * # Safety
+ * - If non-null, `buf` must point to an [`OptikosBuffer`] previously returned by `optikos`
+ *   that has not already been freed.
  */
 void optikos_buffer_free(struct OptikosBuffer *buf);
 
 /**
- * Creates a new native `OptikosEngine` session handle (SPEC §9.2.A).
+ * Creates a new native [`OptikosEngine`] session handle and writes it to `out_engine`.
  *
- * `config_json` may be empty (`len == 0`) to use defaults; when non-empty it must be valid JSON.
+ * Accepts an empty `config_json` slice (`len == 0`) or whitespace-only string to use
+ * default settings; non-empty input must parse as valid JSON. Initializes the native
+ * platform driver via `create_native_driver`.
+ *
+ * # Inputs
+ * - `config_json`: Borrowed UTF-8 JSON slice containing optional engine configuration.
+ * - `out_engine`: Non-null output pointer receiving the newly allocated `*mut OptikosEngine`.
+ *
+ * # Returns
+ * - [`OptikosStatus::Ok`] on success; otherwise an error status with details recorded in
+ *   `optikos_last_error()`.
+ *
+ * # Safety
+ * - `out_engine` must be a valid, writable pointer to a `*mut OptikosEngine`.
+ * - When `config_json.len > 0`, `config_json.ptr` must be valid for reads of `len` bytes.
  */
 OptikosStatus optikos_engine_new(struct OptikosSlice config_json,
                                  struct OptikosEngine **out_engine);
 
 /**
- * Destroys an `OptikosEngine` session handle and releases all OS driver handles (SPEC §9.2.A).
+ * Destroys an [`OptikosEngine`] session handle and releases its associated OS driver
+ * resources.
+ *
+ * Clears the driver's internal cache before dropping the underlying `EngineHandle` and
+ * wrapper box. Passing a null pointer is a safe no-op.
+ *
+ * # Inputs
+ * - `engine`: Owned pointer to an [`OptikosEngine`] previously created by
+ *   `optikos_engine_new`.
+ *
+ * # Safety
+ * - If non-null, `engine` must have been allocated by `optikos_engine_new` and must not be
+ *   used again or freed more than once.
  */
 void optikos_engine_free(struct OptikosEngine *engine);
 
 /**
- * Queries OS accessibility permission and display DPI status as JSON into `out_buf` (SPEC §9.2.A).
+ * Queries OS accessibility permission and display DPI status and writes the pretty-printed
+ * JSON report to `out_buf`.
+ *
+ * The resulting [`OptikosBuffer`] uses format code `2` (`JsonPretty`) and must be freed
+ * via `optikos_buffer_free`.
+ *
+ * # Inputs
+ * - `engine`: Valid pointer to an active [`OptikosEngine`] handle.
+ * - `out_buf`: Non-null output pointer receiving the Rust-owned [`OptikosBuffer`].
+ *
+ * # Returns
+ * - [`OptikosStatus::Ok`] on success; otherwise an error status with details recorded in
+ *   `optikos_last_error()`.
+ *
+ * # Safety
+ * - `engine` must be a valid, unfreed [`OptikosEngine`] handle.
+ * - `out_buf` must be a valid, writable pointer to an [`OptikosBuffer`].
  */
 OptikosStatus optikos_check_permissions(const struct OptikosEngine *engine,
                                         struct OptikosBuffer *out_buf);
 
 /**
- * Captures a UI snapshot using JSON-encoded `CaptureScope` and `SnapshotOptions` slices (SPEC §9.2.A).
+ * Captures a UI snapshot using JSON-encoded `CaptureScope` and `SnapshotOptions` slices.
  *
- * Passing an empty slice (`len == 0`) for `scope_json` or `options_json` selects defaults
- * (`CaptureScope::ActiveWindow` and `SnapshotOptions::default()`).
+ * Passing an empty slice (`len == 0`) or whitespace-only string for `scope_json` or
+ * `options_json` selects defaults (`CaptureScope::ActiveWindow` and
+ * `SnapshotOptions::default()`). Updates the engine's cached baseline snapshot upon
+ * success and encodes the output as binary (`format_code == 3`) or formatted text
+ * (`0` = CompactDsl, `1` = Json, `2` = JsonPretty).
+ *
+ * # Inputs
+ * - `engine`: Valid pointer to an active [`OptikosEngine`] handle.
+ * - `scope_json`: Borrowed UTF-8 JSON slice specifying the capture scope.
+ * - `options_json`: Borrowed UTF-8 JSON slice specifying snapshot options.
+ * - `format_code`: Wire format tag (`0..=3`).
+ * - `out_buf`: Non-null output pointer receiving the Rust-owned [`OptikosBuffer`].
+ *
+ * # Returns
+ * - [`OptikosStatus::Ok`] on success; otherwise an error status with details recorded in
+ *   `optikos_last_error()`.
+ *
+ * # Safety
+ * - `engine` must be a valid, unfreed [`OptikosEngine`] handle.
+ * - `out_buf` must be a valid, writable pointer to an [`OptikosBuffer`].
+ * - Non-empty `scope_json` and `options_json` slices must be valid for reads of `len` bytes.
  */
 OptikosStatus optikos_capture_snapshot(const struct OptikosEngine *engine,
                                        struct OptikosSlice scope_json,
@@ -168,8 +330,28 @@ OptikosStatus optikos_capture_snapshot(const struct OptikosEngine *engine,
                                        struct OptikosBuffer *out_buf);
 
 /**
- * Captures a new snapshot and computes an incremental `SnapshotDelta` against the engine's
- * previously cached snapshot (falling back to a full snapshot if no baseline exists).
+ * Captures a new UI snapshot and computes an incremental `SnapshotDelta` against the
+ * engine's previously cached snapshot.
+ *
+ * Falls back to encoding a full snapshot when no prior baseline exists. Updates the cached
+ * baseline snapshot upon success and encodes the output using `format_code`
+ * (`3` = binary `OPTK` frame, `0..=2` = text formats).
+ *
+ * # Inputs
+ * - `engine`: Valid pointer to an active [`OptikosEngine`] handle.
+ * - `scope_json`: Borrowed UTF-8 JSON slice specifying the capture scope.
+ * - `options_json`: Borrowed UTF-8 JSON slice specifying snapshot options.
+ * - `format_code`: Wire format tag (`0..=3`).
+ * - `out_buf`: Non-null output pointer receiving the Rust-owned [`OptikosBuffer`].
+ *
+ * # Returns
+ * - [`OptikosStatus::Ok`] on success; otherwise an error status with details recorded in
+ *   `optikos_last_error()`.
+ *
+ * # Safety
+ * - `engine` must be a valid, unfreed [`OptikosEngine`] handle.
+ * - `out_buf` must be a valid, writable pointer to an [`OptikosBuffer`].
+ * - Non-empty `scope_json` and `options_json` slices must be valid for reads of `len` bytes.
  */
 OptikosStatus optikos_capture_delta(const struct OptikosEngine *engine,
                                     struct OptikosSlice scope_json,
@@ -178,8 +360,26 @@ OptikosStatus optikos_capture_delta(const struct OptikosEngine *engine,
                                     struct OptikosBuffer *out_buf);
 
 /**
- * Evaluates a `SelectorQuery` string against `scope_json` and writes matching `UiNode[]` JSON
- * into `out_buf` (SPEC §9.2.A).
+ * Evaluates a `SelectorQuery` string against `scope_json` and writes matching `UiNode[]`
+ * JSON into `out_buf`.
+ *
+ * Uses default [`SnapshotOptions`] for the query and stores compact JSON in `out_buf`
+ * with format code `1` (`Json`).
+ *
+ * # Inputs
+ * - `engine`: Valid pointer to an active [`OptikosEngine`] handle.
+ * - `scope_json`: Borrowed UTF-8 JSON slice specifying the capture scope.
+ * - `selector`: Borrowed UTF-8 slice containing the selector query string.
+ * - `out_buf`: Non-null output pointer receiving the Rust-owned [`OptikosBuffer`].
+ *
+ * # Returns
+ * - [`OptikosStatus::Ok`] on success; otherwise an error status with details recorded in
+ *   `optikos_last_error()`.
+ *
+ * # Safety
+ * - `engine` must be a valid, unfreed [`OptikosEngine`] handle.
+ * - `out_buf` must be a valid, writable pointer to an [`OptikosBuffer`].
+ * - Non-empty `scope_json` and `selector` slices must be valid for reads of `len` bytes.
  */
 OptikosStatus optikos_query_nodes(const struct OptikosEngine *engine,
                                   struct OptikosSlice scope_json,
@@ -187,8 +387,26 @@ OptikosStatus optikos_query_nodes(const struct OptikosEngine *engine,
                                   struct OptikosBuffer *out_buf);
 
 /**
- * Resolves the topmost accessible element at physical screen coordinate `(x, y)` and writes
- * the serialized `UiNode` JSON into `out_buf` (or an empty buffer if no element is hit).
+ * Resolves the topmost accessible UI element at physical screen coordinate `(x, y)` and
+ * writes the serialized `UiNode` JSON into `out_buf`.
+ *
+ * If no element is found at the given coordinate, writes an empty [`OptikosBuffer`] with
+ * format code `1` (`Json`). When a node is found, the returned buffer must be freed via
+ * `optikos_buffer_free`.
+ *
+ * # Inputs
+ * - `engine`: Valid pointer to an active [`OptikosEngine`] handle.
+ * - `x`: Horizontal physical screen coordinate in pixels.
+ * - `y`: Vertical physical screen coordinate in pixels.
+ * - `out_buf`: Non-null output pointer receiving the Rust-owned [`OptikosBuffer`].
+ *
+ * # Returns
+ * - [`OptikosStatus::Ok`] on success; otherwise an error status with details recorded in
+ *   `optikos_last_error()`.
+ *
+ * # Safety
+ * - `engine` must be a valid, unfreed [`OptikosEngine`] handle.
+ * - `out_buf` must be a valid, writable pointer to an [`OptikosBuffer`].
  */
 OptikosStatus optikos_hit_test(const struct OptikosEngine *engine,
                                int32_t x,
@@ -197,9 +415,31 @@ OptikosStatus optikos_hit_test(const struct OptikosEngine *engine,
 
 /**
  * Subscribes to OS accessibility events matching `filter_json` and invokes `callback` on a
- * background thread with each JSON-encoded `UiEvent`.
+ * background thread (`"optikos-ffi-events"`) with each JSON-encoded `UiEvent`.
  *
- * The returned `OptikosEventSubscription*` must be released with `optikos_unsubscribe_events`.
+ * An empty or whitespace-only `filter_json` slice defaults to [`EventFilter::default()`].
+ * The [`OptikosSlice`] passed to `callback` is only valid for the duration of that callback
+ * invocation; callers that need to retain the JSON payload must copy it before returning.
+ * The returned handle must be released via `optikos_unsubscribe_events`.
+ *
+ * # Inputs
+ * - `engine`: Valid pointer to an active [`OptikosEngine`] handle.
+ * - `filter_json`: Borrowed UTF-8 JSON slice specifying the [`EventFilter`].
+ * - `callback`: Non-null C-ABI callback invoked for each matching event.
+ * - `ctx`: Opaque caller-owned context pointer forwarded to `callback`.
+ * - `out_sub`: Non-null output pointer receiving the newly allocated
+ *   `*mut OptikosEventSubscription`.
+ *
+ * # Returns
+ * - [`OptikosStatus::Ok`] on success; otherwise an error status with details recorded in
+ *   `optikos_last_error()`.
+ *
+ * # Safety
+ * - `engine` must be a valid, unfreed [`OptikosEngine`] handle.
+ * - `out_sub` must be a valid, writable pointer to a `*mut OptikosEventSubscription`.
+ * - Non-empty `filter_json` must be valid for reads of `len` bytes.
+ * - `ctx` must remain valid and safe to access from the background event thread until
+ *   `optikos_unsubscribe_events` returns.
  */
 OptikosStatus optikos_subscribe_events(const struct OptikosEngine *engine,
                                        struct OptikosSlice filter_json,
@@ -208,13 +448,45 @@ OptikosStatus optikos_subscribe_events(const struct OptikosEngine *engine,
                                        struct OptikosEventSubscription **out_sub);
 
 /**
- * Stops an active `OptikosEventSubscription`, joins its forwarding thread, and frees it.
+ * Stops an active [`OptikosEventSubscription`], joins its background forwarding thread,
+ * and releases its memory.
+ *
+ * Signals the shared cancellation flag, waits for the worker thread to exit, and drops the
+ * underlying `SubscriptionHandle` and wrapper box. Passing a null pointer is a safe no-op.
+ *
+ * # Inputs
+ * - `sub`: Owned pointer to an [`OptikosEventSubscription`] returned by
+ *   `optikos_subscribe_events`.
+ *
+ * # Safety
+ * - If non-null, `sub` must have been allocated by `optikos_subscribe_events` and must not
+ *   be used again or freed more than once.
  */
 void optikos_unsubscribe_events(struct OptikosEventSubscription *sub);
 
 /**
- * Executes a JSON-encoded `Action` with optional `ActionOptions` JSON and writes the
- * serialized `ActionOutcome` JSON into `out_buf` (SPEC §9.2.A).
+ * Executes a JSON-encoded [`Action`] with optional [`ActionOptions`] JSON and writes the
+ * serialized `ActionOutcome` JSON into `out_buf`.
+ *
+ * Requires a non-empty `action_json` payload. Passing an empty or whitespace-only
+ * `options_json` slice defaults to [`ActionOptions::default()`]. The returned buffer uses
+ * format code `1` (`Json`) and must be freed via `optikos_buffer_free`.
+ *
+ * # Inputs
+ * - `engine`: Valid pointer to an active [`OptikosEngine`] handle.
+ * - `action_json`: Borrowed UTF-8 JSON slice encoding the [`Action`] to execute.
+ * - `options_json`: Borrowed UTF-8 JSON slice encoding optional [`ActionOptions`].
+ * - `out_buf`: Non-null output pointer receiving the Rust-owned [`OptikosBuffer`].
+ *
+ * # Returns
+ * - [`OptikosStatus::Ok`] on success; otherwise an error status with details recorded in
+ *   `optikos_last_error()`.
+ *
+ * # Safety
+ * - `engine` must be a valid, unfreed [`OptikosEngine`] handle.
+ * - `out_buf` must be a valid, writable pointer to an [`OptikosBuffer`].
+ * - Non-empty `action_json` and `options_json` slices must be valid for reads of `len`
+ *   bytes.
  */
 OptikosStatus optikos_execute_action(const struct OptikosEngine *engine,
                                      struct OptikosSlice action_json,
@@ -222,7 +494,18 @@ OptikosStatus optikos_execute_action(const struct OptikosEngine *engine,
                                      struct OptikosBuffer *out_buf);
 
 /**
- * Releases any cached OS UI element handles retained inside `engine`.
+ * Releases any cached OS UI element handles and clears the cached baseline snapshot
+ * retained inside `engine`.
+ *
+ * # Inputs
+ * - `engine`: Valid pointer to an active [`OptikosEngine`] handle.
+ *
+ * # Returns
+ * - [`OptikosStatus::Ok`] on success; otherwise an error status with details recorded in
+ *   `optikos_last_error()`.
+ *
+ * # Safety
+ * - `engine` must be a valid, unfreed [`OptikosEngine`] handle.
  */
 OptikosStatus optikos_clear_cache(const struct OptikosEngine *engine);
 

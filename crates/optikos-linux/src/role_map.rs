@@ -1,12 +1,27 @@
 //! Normalization of Linux AT-SPI2 numeric role IDs (`AtspiRole`) and state-set
-//! bitmasks (`AtspiState`) into canonical `optikos_core` types (SPEC §3.1, §3.2, §10.2).
+//! bitmasks (`AtspiState`) into canonical `optikos_core` types.
+//!
+//! Provides compile-time mapping functions converting AT-SPI2 discriminants (aligned
+//! with `atspi-common v0.6.0`) into [`Role`] variants and [`Capabilities`] bitflags.
 
 use optikos_core::capabilities::Capabilities;
 use optikos_core::role::Role;
 
-/// Maps an AT-SPI2 `AtspiRole` numeric discriminant (`u32`, aligned with `atspi-common v0.6.0`)
-/// to a canonical `Role` and any role-implied `Capabilities` flags (such as `PASSWORD` for
-/// `PasswordText` or `SCROLLABLE` for `ScrollPane`).
+/// Maps an AT-SPI2 `AtspiRole` numeric discriminant (`u32`, aligned with
+/// `atspi-common v0.6.0`) to a canonical [`Role`] and any role-implied [`Capabilities`]
+/// flags (such as `PASSWORD` for `PasswordText` (`40`), `SCROLLABLE` for `ScrollPane`
+/// (`49`) and `Viewport` (`68`), or `RANGE_VALUE` for sliders, progress bars, and spin
+/// buttons).
+///
+/// Covers standard AT-SPI2 role discriminants `0..=129`; any unrecognized value maps to
+/// `(Role::Unknown, Capabilities::empty())`.
+///
+/// # Inputs
+/// - `atspi_role`: Numeric AT-SPI2 role identifier (`u32`).
+///
+/// # Returns
+/// - Tuple `(Role, Capabilities)` containing the canonical role and its baseline
+///   role-implied capability flags.
 #[must_use]
 pub const fn map_atspi_role(atspi_role: u32) -> (Role, Capabilities) {
     match atspi_role {
@@ -261,27 +276,56 @@ pub const fn map_atspi_role(atspi_role: u32) -> (Role, Capabilities) {
 }
 
 /// AT-SPI2 `AtspiStateType` bit positions in the two-word `[u32; 2]` state bitfield
-/// returned by `org.a11y.atspi.Accessible.GetState` (`word = bit / 32`, `mask = 1 << (bit % 32)`).
+/// returned by `org.a11y.atspi.Accessible.GetState` (`word = bit / 32`,
+/// `mask = 1 << (bit % 32)`).
 mod atspi_state {
+    /// Control is currently checked or toggled on (`STATE_CHECKED`).
     pub const CHECKED: u32 = 4;
+    /// Text content can be modified by the user (`STATE_EDITABLE`).
     pub const EDITABLE: u32 = 7;
+    /// Control is enabled for interaction (`STATE_ENABLED`).
     pub const ENABLED: u32 = 8;
+    /// Control can expand or collapse child content (`STATE_EXPANDABLE`).
     pub const EXPANDABLE: u32 = 9;
+    /// Expandable control is currently expanded (`STATE_EXPANDED`).
     pub const EXPANDED: u32 = 10;
+    /// Control can accept keyboard focus (`STATE_FOCUSABLE`).
     pub const FOCUSABLE: u32 = 11;
+    /// Control currently holds keyboard focus (`STATE_FOCUSED`).
     pub const FOCUSED: u32 = 12;
+    /// Toggleable control is in an indeterminate/mixed state (`STATE_INDETERMINATE`).
     pub const INDETERMINATE: u32 = 15;
+    /// Container manages its own virtualized descendants (`STATE_MANAGES_DESCENDANTS`).
     pub const MANAGES_DESCENDANTS: u32 = 16;
+    /// Window or dialog blocks interaction with underlying windows (`STATE_MODAL`).
     pub const MODAL: u32 = 17;
+    /// Text control accepts multiple lines (`STATE_MULTI_LINE`).
     pub const MULTI_LINE: u32 = 18;
+    /// Control supports selection (`STATE_SELECTABLE`).
     pub const SELECTABLE: u32 = 22;
+    /// Control is currently selected (`STATE_SELECTED`).
     pub const SELECTED: u32 = 23;
+    /// Control responds to user input (`STATE_SENSITIVE`).
     pub const SENSITIVE: u32 = 24;
+    /// Control is currently painted on screen (`STATE_SHOWING`).
     pub const SHOWING: u32 = 25;
+    /// Control is marked visible in the layout (`STATE_VISIBLE`).
     pub const VISIBLE: u32 = 29;
+    /// Control value cannot be edited (`STATE_READ_ONLY`).
     pub const READ_ONLY: u32 = 41;
 }
 
+/// Tests whether `bit` is set in the AT-SPI2 state bitfield slice `states`.
+///
+/// Computes `word_idx = (bit / 32) as usize` and checks bit `bit % 32`. Returns `false`
+/// when `word_idx` is out of bounds.
+///
+/// # Inputs
+/// - `states`: Slice of `u32` words returned by `GetState`.
+/// - `bit`: `AtspiStateType` bit position from [`atspi_state`].
+///
+/// # Returns
+/// - `true` if the corresponding bit is set; `false` otherwise.
 #[inline]
 const fn has_state(states: &[u32], bit: u32) -> bool {
     let word_idx = (bit / 32) as usize;
@@ -291,8 +335,24 @@ const fn has_state(states: &[u32], bit: u32) -> bool {
     (states[word_idx] & (1u32 << (bit % 32))) != 0
 }
 
-/// Converts an AT-SPI2 state bitfield (`&[u32]`, typically 2 elements) into `Capabilities`,
-/// and refines `Role::TextField` -> `Role::TextArea` when `STATE_MULTI_LINE` is active.
+/// Converts an AT-SPI2 state bitfield (`&[u32]`, typically two elements) into canonical
+/// [`Capabilities`] flags and refines `Role::TextField` to `Role::TextArea` when
+/// `STATE_MULTI_LINE` is set.
+///
+/// In addition to direct 1:1 flag mappings, applies two composite rules when `states` is
+/// non-empty:
+/// - **Disabled**: Sets [`Capabilities::DISABLED`] if either `STATE_ENABLED` or
+///   `STATE_SENSITIVE` is missing.
+/// - **Offscreen**: Sets [`Capabilities::OFFSCREEN`] if neither `STATE_VISIBLE` nor
+///   `STATE_SHOWING` is present.
+///
+/// # Inputs
+/// - `states`: Raw AT-SPI2 state bitfield words (`&[u32]`).
+/// - `role`: Mutable reference to the mapped [`Role`], promoted from `TextField` to
+///   `TextArea` for multi-line inputs.
+///
+/// # Returns
+/// - Derived [`Capabilities`] bitflags.
 #[must_use]
 pub fn map_atspi_states(states: &[u32], role: &mut Role) -> Capabilities {
     let mut caps = Capabilities::empty();
@@ -356,8 +416,20 @@ pub fn map_atspi_states(states: &[u32], role: &mut Role) -> Capabilities {
     caps
 }
 
-/// Maps AT-SPI2 D-Bus interface names advertised by `Accessible.GetInterfaces`
-/// into additional `Capabilities` flags.
+/// Maps AT-SPI2 D-Bus interface names advertised by `Accessible.GetInterfaces` into
+/// supplementary [`Capabilities`] flags.
+///
+/// Recognizes:
+/// - `org.a11y.atspi.Action` → [`Capabilities::CLICKABLE`]
+/// - `org.a11y.atspi.EditableText` → [`Capabilities::EDITABLE`]
+/// - `org.a11y.atspi.Selection` → [`Capabilities::SELECTABLE`]
+/// - `org.a11y.atspi.Value` → [`Capabilities::RANGE_VALUE`]
+///
+/// # Inputs
+/// - `interfaces`: Slice of D-Bus interface names implemented by the accessible object.
+///
+/// # Returns
+/// - Combined [`Capabilities`] implied by the advertised interfaces.
 #[must_use]
 pub fn capabilities_from_interfaces(interfaces: &[String]) -> Capabilities {
     let mut caps = Capabilities::empty();
@@ -373,7 +445,17 @@ pub fn capabilities_from_interfaces(interfaces: &[String]) -> Capabilities {
     caps
 }
 
-/// Returns a human-readable AT-SPI2 role name for `PlatformMeta::native_role`.
+/// Returns a human-readable AT-SPI2 role name for diagnostic metadata
+/// (`PlatformMeta::native_role`).
+///
+/// Formats known role discriminants as their canonical `ROLE_*` strings and any other
+/// numeric ID as `"ATSPI_ROLE_<id>"`.
+///
+/// # Inputs
+/// - `atspi_role`: Numeric AT-SPI2 role discriminant (`u32`).
+///
+/// # Returns
+/// - Role name `String`.
 #[must_use]
 pub fn atspi_role_name(atspi_role: u32) -> String {
     match atspi_role {
@@ -420,10 +502,14 @@ pub fn atspi_role_name(atspi_role: u32) -> String {
     }
 }
 
+/// Unit tests verifying AT-SPI2 role mappings, state-bit conversions, multi-line role
+/// promotion, and disabled/offscreen inference.
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Helper that packs a slice of AT-SPI2 state bit positions into a two-word `[u32; 2]`
+    /// bitfield for unit tests.
     fn state_words(bits: &[u32]) -> [u32; 2] {
         let mut words = [0u32; 2];
         for &b in bits {
@@ -432,6 +518,9 @@ mod tests {
         words
     }
 
+    /// Verifies [`map_atspi_role`] maps `PushButton` (`43`) to `Role::Button` with
+    /// `CLICKABLE`, `PasswordText` (`40`) to `Role::TextField` with `EDITABLE | PASSWORD`,
+    /// and `DocumentWeb` (`95`) to `Role::Document`.
     #[test]
     fn maps_roles_and_password_capability() {
         let (btn_role, btn_caps) = map_atspi_role(43);
@@ -447,6 +536,10 @@ mod tests {
         assert_eq!(doc_role, Role::Document);
     }
 
+    /// Verifies [`map_atspi_states`] maps `EDITABLE` and `FOCUSED`, promotes
+    /// `Role::TextField` to `Role::TextArea` when `MULTI_LINE` is set, and leaves `DISABLED`
+    /// and `OFFSCREEN` unset when `ENABLED`, `SENSITIVE`, `VISIBLE`, and `SHOWING` are
+    /// present.
     #[test]
     fn maps_atspi_state_bits_and_multiline_promotion() {
         let words = state_words(&[
@@ -468,6 +561,8 @@ mod tests {
         assert!(!caps.contains(Capabilities::OFFSCREEN));
     }
 
+    /// Verifies [`map_atspi_states`] infers both `DISABLED` and `OFFSCREEN` when a
+    /// non-empty state set lacks `ENABLED`/`SENSITIVE` and `VISIBLE`/`SHOWING`.
     #[test]
     fn detects_disabled_and_offscreen_when_states_absent() {
         let words = state_words(&[atspi_state::FOCUSABLE]);

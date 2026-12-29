@@ -1,27 +1,44 @@
 //! `optikos-core` — Cross-platform semantic UI perception, pruning, deterministic
 //! hashing, query evaluation, security policy enforcement, and actuation contract.
 //!
-//! This crate forms the platform-agnostic core of Optikos (SPEC §2–§10). Native OS
-//! backends (`optikos-win`, `optikos-linux`, `optikos-mac`), C-ABI bindings (`optikos-ffi`),
+//! This crate forms the platform-agnostic core of Optikos. Native OS backends
+//! (`optikos-win`, `optikos-linux`, `optikos-mac`), C-ABI bindings (`optikos-ffi`),
 //! and the command-line runner (`optikos-cli`) depend exclusively on the schemas and
-//! [`PlatformDriver`] trait defined here.
+//! [`driver::PlatformDriver`] trait defined here.
 
+/// UI interaction commands, options, target resolution info, and execution outcomes.
 pub mod action;
+/// In-memory handle registry mapping snapshot `ref_id` values to platform element handles.
 pub mod cache;
+/// Bitflags describing supported interaction and state capabilities on a [`node::UiNode`].
 pub mod capabilities;
+/// Text (`CompactDsl`, `Json`, `JsonPretty`) and binary (`OPTK`) snapshot/delta codecs.
 pub mod codec;
+/// Incremental snapshot diffing and delta operation generation.
 pub mod diff;
+/// Core [`driver::PlatformDriver`] trait and OS permission reporting schemas.
 pub mod driver;
+/// Structured error types and [`error::OptikosResult`] alias across `optikos-core`.
 pub mod error;
+/// Accessibility event types, filters, and publisher/stream dispatch primitives.
 pub mod event;
+/// Physical/logical coordinates, bounding boxes, and display DPI metadata.
 pub mod geometry;
+/// Label normalization and deterministic structural hashing for UI nodes.
 pub mod hash;
+/// In-memory mock driver implementation for headless testing and integration suites.
 pub mod mock;
+/// Core semantic UI tree node, value, toggle state, and window context types.
 pub mod node;
+/// Tree pruning, wrapper flattening, and sequential `ref_id` assignment.
 pub mod prune;
+/// Selector query parser, AST, and snapshot evaluation engine.
 pub mod query;
+/// Platform-agnostic semantic UI role enumeration.
 pub mod role;
+/// Access control policies, secret redaction, destructive-action guards, and audit logging.
 pub mod security;
+/// Capture scope, snapshot options, statistics, and [`snapshot::UiSnapshot`] container.
 pub mod snapshot;
 
 /// Ergonomic re-exports of the primary types and traits across `optikos-core`.
@@ -64,10 +81,23 @@ pub mod prelude {
 /// Canonical crate version string reported in diagnostics and FFI metadata.
 pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// End-to-end integration tests exercising the full `optikos-core` pipeline using
+/// [`MockDriver`].
 #[cfg(test)]
 mod integration_tests {
     use crate::prelude::*;
 
+    /// Verifies capture, password redaction, DSL encoding, selector querying, text actuation,
+    /// and incremental delta computation against a synthetic `"Account Portal"` scene.
+    ///
+    /// Builds a mock window with a `"Username"` field, a `"Password"` field containing
+    /// `"top-secret-password"`, and a `"Sign In"` button, then:
+    /// 1. Captures an initial snapshot, encodes it as `CompactDsl`, and asserts the password
+    ///    value is replaced with `"[REDACTED]"`.
+    /// 2. Queries `role=TextField && name="Username"` and executes [`Action::SetText`] with
+    ///    `expected_snapshot_id` set to the first snapshot.
+    /// 3. Captures a second snapshot, computes a [`SnapshotDelta`], and verifies a single
+    ///    incremental operation reflecting the updated value without requiring a full sync.
     #[test]
     fn full_pipeline_capture_dsl_query_actuate_and_delta() {
         let driver = MockDriver::new();

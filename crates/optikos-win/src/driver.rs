@@ -1,3 +1,10 @@
+//! High-level Windows implementation of [`optikos_core::driver::PlatformDriver`].
+//!
+//! Coordinates COM Multi-Threaded Apartment (MTA) initialization, the `CUIAutomation`
+//! singleton, a background MTA worker thread, global UIA event listeners, snapshot
+//! caching, action target resolution, execution/access security guards, and
+//! post-action settle policies.
+
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -52,6 +59,10 @@ use crate::window::{
     set_window_visual_state, WindowVisualOp,
 };
 
+/// Mutable runtime state protected by a `Mutex` inside [`WindowsDriver`].
+///
+/// Groups the most recent captured snapshot, live UIA element handle cache, and the
+/// active security/execution policies so they can be updated and queried atomically.
 struct DriverState {
     latest_snapshot: Option<UiSnapshot>,
     handle_cache: WinHandleCache,
@@ -61,7 +72,12 @@ struct DriverState {
     confirmation_hook: Option<Arc<dyn ConfirmationHook>>,
 }
 
-/// Native Windows UI Automation + Win32 `PlatformDriver` implementation (SPEC §10.1).
+/// Native Windows UI Automation (COM/UIA) and Win32 [`PlatformDriver`] implementation.
+///
+/// Holds the `CUIAutomation` singleton, a dedicated background MTA worker thread
+/// (`_mta_worker`), an atomic snapshot ID counter, the mutation clock and event
+/// subscriber hub, an optional RAII event-handler registration, and mutex-guarded
+/// [`DriverState`].
 pub struct WindowsDriver {
     uia: IUIAutomation,
     _mta_worker: MtaWorker,
@@ -72,14 +88,30 @@ pub struct WindowsDriver {
     state: Mutex<DriverState>,
 }
 
-// `CUIAutomation` initialized in MTA mode is free-threaded across threads.
+/// Marks [`WindowsDriver`] as safe to move and share across threads because
+/// `CUIAutomation` initialized in Multi-Threaded Apartment (MTA) mode is
+/// free-threaded.
 unsafe impl Send for WindowsDriver {}
+
+/// Marks [`WindowsDriver`] as safe to move and share across threads because
+/// `CUIAutomation` initialized in Multi-Threaded Apartment (MTA) mode is
+/// free-threaded.
 unsafe impl Sync for WindowsDriver {}
 
 impl WindowsDriver {
-    /// Initializes COM (MTA), creates the `CUIAutomation` singleton, spawns the
-    /// dedicated MTA worker thread, and registers global UIA event listeners for
-    /// `SettlePolicy::UntilTreeQuiet` and `subscribe_events`.
+    /// Initializes Per-Monitor v2 DPI awareness, spawns the dedicated MTA worker thread,
+    /// initializes COM in MTA mode, creates the `CUIAutomation` singleton, and registers
+    /// global UIA event listeners for `SettlePolicy::UntilTreeQuiet` and
+    /// `subscribe_events`.
+    ///
+    /// Tolerates `S_FALSE` or `RPC_E_CHANGED_MODE` from `CoInitializeEx` in case the
+    /// calling thread already initialized COM in another mode. Event listener registration
+    /// is best-effort and stored as `None` if it fails.
+    ///
+    /// # Returns
+    /// - `Ok(WindowsDriver)` ready to capture snapshots and execute actions.
+    /// - `Err(OptikosError::Driver)` if spawning the MTA worker or calling
+    ///   `CoCreateInstance(CUIAutomation)` fails.
     pub fn new() -> OptikosResult<Self> {
         ensure_per_monitor_v2_dpi();
 
@@ -126,7 +158,15 @@ impl WindowsDriver {
         })
     }
 
-    /// Updates the active `AccessControlPolicy` (allowlist/denylist/read-only rules).
+    /// Replaces the active [`AccessControlPolicy`] (allowlist, denylist, and read-only
+    /// process rules) enforced before executing actions.
+    ///
+    /// # Inputs
+    /// - `policy`: New [`AccessControlPolicy`] to install.
+    ///
+    /// # Returns
+    /// - `Ok(())` once updated.
+    /// - `Err(OptikosError::Driver)` if the internal state mutex is poisoned.
     pub fn set_access_policy(&self, policy: AccessControlPolicy) -> OptikosResult<()> {
         let mut guard = self
             .state
@@ -136,7 +176,15 @@ impl WindowsDriver {
         Ok(())
     }
 
-    /// Updates the runtime `ExecutionGuardPolicy` (rate-limit, loop-breaker, audit log).
+    /// Replaces the active [`ExecutionGuardPolicy`] (rate limits, loop-breaker, and audit
+    /// logging settings) and rebuilds the runtime [`ExecutionGuard`].
+    ///
+    /// # Inputs
+    /// - `policy`: New [`ExecutionGuardPolicy`] to install.
+    ///
+    /// # Returns
+    /// - `Ok(())` once updated.
+    /// - `Err(OptikosError::Driver)` if the internal state mutex is poisoned.
     pub fn set_guard_policy(&self, policy: ExecutionGuardPolicy) -> OptikosResult<()> {
         let mut guard = self
             .state
@@ -147,7 +195,16 @@ impl WindowsDriver {
         Ok(())
     }
 
-    /// Registers a `ConfirmationHook` callback for gating destructive actions.
+    /// Registers or clears the [`ConfirmationHook`] callback used to gate destructive
+    /// actions before they are dispatched.
+    ///
+    /// # Inputs
+    /// - `hook`: `Some(Arc<dyn ConfirmationHook>)` to enable confirmation prompts, or
+    ///   `None` to clear the hook.
+    ///
+    /// # Returns
+    /// - `Ok(())` once updated.
+    /// - `Err(OptikosError::Driver)` if the internal state mutex is poisoned.
     pub fn set_confirmation_hook(
         &self,
         hook: Option<Arc<dyn ConfirmationHook>>,
@@ -160,13 +217,42 @@ impl WindowsDriver {
         Ok(())
     }
 
-    /// Triggers the emergency kill-switch to abort any in-flight or subsequent action.
+    /// Activates the emergency kill-switch on the internal [`ExecutionGuard`] to abort
+    /// any in-flight or subsequent action.
+    ///
+    /// Silently does nothing if the internal state mutex is poisoned.
     pub fn trigger_abort(&self) {
         if let Ok(guard) = self.state.lock() {
             guard.guard.trigger_abort();
         }
     }
 
+    /// Resolves a [`NodeTarget`] (`RefId`, `StableHash`, or `Query`) into a concrete
+    /// [`UiNode`], an optional cached [`IUIAutomationElement`], and the owning window's
+    /// process name.
+    ///
+    /// Resolution strategy by variant:
+    /// - **`RefId`**: Looks up the node in `latest_snapshot`, verifies
+    ///   `options.expected_snapshot_id` (returning [`OptikosError::StaleRef`] on
+    ///   mismatch), and pulls the retained COM handle from `handle_cache`.
+    /// - **`StableHash`**: Checks `latest_snapshot` first; on a miss, captures a fresh
+    ///   `ActiveWindow` snapshot and retries.
+    /// - **`Query`**: Captures a fresh `ActiveWindow` snapshot and evaluates the selector.
+    ///   If empty and `options.scroll_to_find` is enabled, scrolls down up to
+    ///   `max_scroll_pages.max(1)` pages and re-captures between attempts. Returns
+    ///   [`OptikosError::AmbiguousTarget`] when multiple nodes match and
+    ///   `options.allow_first_match` is `false`.
+    ///
+    /// # Inputs
+    /// - `target`: [`NodeTarget`] specifying how to locate the UI element.
+    /// - `options`: [`ActionOptions`] controlling stale-ref checks, scrolling, and
+    ///   ambiguity handling.
+    ///
+    /// # Returns
+    /// - `Ok((UiNode, Option<IUIAutomationElement>, String))` containing the matched node,
+    ///   its cached COM element handle (if still retained), and the owning process name.
+    /// - `Err(OptikosError)` if no snapshot exists, the ref is stale, the target is
+    ///   missing or ambiguous, or the variant is unsupported.
     fn resolve_action_target(
         &self,
         target: &NodeTarget,
@@ -297,6 +383,24 @@ impl WindowsDriver {
         }
     }
 
+    /// Waits after an action completes according to the requested [`SettlePolicy`].
+    ///
+    /// Behavior by variant:
+    /// - **`None`**: Returns immediately.
+    /// - **`FixedDelay(ms)`**: Sleeps for `ms` clamped to `10..=2_000`.
+    /// - **`UntilTreeQuiet`**: Waits on `mutation_clock.wait_until_quiet` until the UI
+    ///   stops emitting events for `quiet_window_ms` or `max_wait_ms` expires.
+    /// - **`VerifyCondition`**: Polls `ActiveWindow` snapshots every `40 ms` up to
+    ///   `timeout_ms` (clamped to `50..=10_000`) until `condition` matches at least one
+    ///   node; otherwise returns [`OptikosError::PostConditionTimeout`].
+    ///
+    /// # Inputs
+    /// - `settle`: [`SettlePolicy`] to apply.
+    ///
+    /// # Returns
+    /// - `Ok(())` once settled or when the condition is satisfied.
+    /// - `Err(OptikosError::PostConditionTimeout)` if `VerifyCondition` expires before
+    ///   matching.
     fn apply_settle_policy(&self, settle: &SettlePolicy) -> OptikosResult<()> {
         match settle {
             SettlePolicy::None => Ok(()),
@@ -341,10 +445,24 @@ impl WindowsDriver {
 }
 
 impl PlatformDriver for WindowsDriver {
+    /// Returns the static driver identifier `"windows"`.
+    ///
+    /// # Returns
+    /// - `"windows"`.
     fn platform_name(&self) -> &'static str {
         "windows"
     }
 
+    /// Verifies that UI Automation is reachable and enumerates active physical displays.
+    ///
+    /// Calls `IUIAutomation::GetRootElement()` to confirm the COM MTA session and desktop
+    /// accessibility tree are accessible. Appends a diagnostic message when
+    /// `GetRootElement` fails. On Windows, input injection via `SendInput` is assumed
+    /// available (`input_injection_available: true`).
+    ///
+    /// # Returns
+    /// - `Ok(PermissionReport)` containing platform name, accessibility status, input
+    ///   availability, any diagnostics, and enumerated [`DisplayInfo`] entries.
     fn check_permissions(&self) -> OptikosResult<PermissionReport> {
         let displays = enumerate_displays();
         let root_ok = unsafe { self.uia.GetRootElement() }.is_ok();
@@ -365,6 +483,33 @@ impl PlatformDriver for WindowsDriver {
         })
     }
 
+    /// Captures a complete, pruned, redacted, and hashed [`UiSnapshot`] across all
+    /// windows matching `scope`.
+    ///
+    /// Execution steps:
+    /// 1. Clamps `options`, allocates a monotonic `snapshot_id`, and snapshots the active
+    ///    [`AccessControlPolicy`].
+    /// 2. Resolves matching HWNDs (`resolve_windows`) and enumerates active displays
+    ///    (`enumerate_displays`).
+    /// 3. For each window, checks `access_policy.can_perceive` and `check_uipi_access`.
+    ///    Blocked windows are still recorded in `windows_meta` with
+    ///    `access_blocked = true` and skipped for traversal.
+    /// 4. Extracts each allowed window's UIA tree (`extract_window_tree`), converts it to
+    ///    a [`UiNode`] hierarchy, and remaps temporary node IDs into `temp_element_map`.
+    /// 5. Prunes/numbers each window subtree, scrubs sensitive fields
+    ///    (`sanitize_and_redact_tree`), and assigns collision-free deterministic hashes
+    ///    (`assign_tree_hashes`).
+    /// 6. Assigns final global `@ref_id` values (`1..=N`), collects live
+    ///    `IUIAutomationElement` handle bindings, records timing/node stats, and stores
+    ///    the snapshot and handles in `self.state`.
+    ///
+    /// # Inputs
+    /// - `scope`: [`CaptureScope`] selecting target windows or processes.
+    /// - `options`: [`SnapshotOptions`] governing traversal depth, budgets, and pruning.
+    ///
+    /// # Returns
+    /// - `Ok(UiSnapshot)` containing displays, window metadata, roots, and [`CaptureStats`].
+    /// - `Err(OptikosError)` if the state mutex is poisoned or `resolve_windows` fails.
     fn capture_snapshot(
         &self,
         scope: &CaptureScope,
@@ -456,6 +601,17 @@ impl PlatformDriver for WindowsDriver {
         Ok(snapshot)
     }
 
+    /// Captures a fresh snapshot for `scope` and returns cloned [`UiNode`] entries matching
+    /// `query`.
+    ///
+    /// # Inputs
+    /// - `scope`: [`CaptureScope`] to snapshot.
+    /// - `query`: [`SelectorQuery`] evaluated against the captured snapshot.
+    /// - `options`: [`SnapshotOptions`] passed to [`Self::capture_snapshot`].
+    ///
+    /// # Returns
+    /// - `Ok(Vec<UiNode>)` containing all matching nodes in snapshot order.
+    /// - `Err(OptikosError)` if capturing the snapshot fails.
     fn query_nodes(
         &self,
         scope: &CaptureScope,
@@ -466,6 +622,38 @@ impl PlatformDriver for WindowsDriver {
         Ok(query.evaluate(&snapshot).into_iter().cloned().collect())
     }
 
+    /// Executes a semantic or hardware-fallback [`Action`] with security checks, settle
+    /// waits, and optional audit logging.
+    ///
+    /// Handling flow:
+    /// 1. **Direct window/hardware actions** (`ActivateWindow`, `MinimizeWindow`,
+    ///    `MaximizeWindow`, `RestoreWindow`, `CloseWindow`, `MouseMove`, `MouseClickAt`,
+    ///    `KeyDown`, `KeyUp`): Executed immediately without target resolution, applying
+    ///    `options.settle` where appropriate.
+    /// 2. **Targeted actions** (`action.target()` is `Some`):
+    ///    - Resolves the target via [`Self::resolve_action_target`].
+    ///    - Enforces `access_policy.check_actuation`, `guard.check_and_record` (rate
+    ///      limit / loop-breaker / abort flag), and optional destructive-action
+    ///      confirmation via `confirmation_hook`.
+    ///    - Rejects controls flagged [`Capabilities::DISABLED`] with
+    ///      [`OptikosError::InvalidControlState`].
+    ///    - Scrolls offscreen controls into view via `uia_scroll_into_view` when
+    ///      `options.auto_scroll_into_view` is enabled.
+    ///    - Dispatches to `self.dispatch_targeted_action`, applies `options.settle`, and
+    ///      appends an audit record if `audit_log_path` is configured.
+    /// 3. **Untargeted input actions** (`KeyPress`, `KeyCombo`, `Scroll`): Sent globally
+    ///    as hardware fallback via `SendInput`, followed by `options.settle`.
+    ///
+    /// # Inputs
+    /// - `action`: [`Action`] to execute.
+    /// - `options`: [`ActionOptions`] controlling fallback, settle, scrolling, and
+    ///   confirmation behavior.
+    ///
+    /// # Returns
+    /// - `Ok(ActionOutcome)` reporting execution status, optional resolved target info,
+    ///   and elapsed duration in milliseconds.
+    /// - `Err(OptikosError)` on policy denial, disabled control, missing/ambiguous/stale
+    ///   target, confirmation denial/timeout, or underlying Win32/UIA failure.
     fn execute_action(
         &self,
         action: &Action,
@@ -685,6 +873,24 @@ impl PlatformDriver for WindowsDriver {
         }
     }
 
+    /// Resolves the topmost accessible UI element at physical screen coordinate `point`.
+    ///
+    /// Steps:
+    /// 1. Finds the window under `point` via `WindowFromPoint` and validates it with `IsWindow`.
+    /// 2. Walks to the root ancestor window (`GetAncestor(..., GA_ROOT)`), retrieves its PID, and
+    ///    checks UIPI access. If blocked by UIPI, returns a placeholder `Role::Window` node marked
+    ///    [`Capabilities::OCCLUDED`] with its title.
+    /// 3. Calls `IUIAutomation::ElementFromPoint`, reads core UIA properties (control type,
+    ///    enabled, offscreen, focusable, focused, password), extracts cached patterns via
+    ///    `extract_cached_patterns`, omits `name` for password fields, and enforces password
+    ///    redaction before returning the node.
+    ///
+    /// # Inputs
+    /// - `point`: Physical screen coordinate [`Point`] to hit-test.
+    ///
+    /// # Returns
+    /// - `Ok(Some(UiNode))` for the element (or UIPI-occluded window) under `point`.
+    /// - `Ok(None)` if no valid window or UIA element exists at `point`.
     fn hit_test(&self, point: Point) -> OptikosResult<Option<UiNode>> {
         let win_pt = POINT {
             x: point.x,
@@ -742,12 +948,24 @@ impl PlatformDriver for WindowsDriver {
         Ok(Some(node))
     }
 
+    /// Creates a bounded [`EventStream`] filtered by `filter` and registers its publisher with
+    /// `self.subscriber_hub` to receive UIA mutation and notification events.
+    ///
+    /// # Inputs
+    /// - `filter`: [`EventFilter`] defining which event kinds and properties to deliver.
+    ///
+    /// # Returns
+    /// - `Ok(EventStream)` backed by a channel of capacity `DEFAULT_EVENT_CHANNEL_CAPACITY`.
     fn subscribe_events(&self, filter: EventFilter) -> OptikosResult<EventStream> {
         let (publisher, stream) = EventStream::bounded(DEFAULT_EVENT_CHANNEL_CAPACITY, filter);
         self.subscriber_hub.add_subscriber(publisher);
         Ok(stream)
     }
 
+    /// Clears all cached `IUIAutomationElement` handles and drops `latest_snapshot` so
+    /// retained COM references are released immediately.
+    ///
+    /// Silently does nothing if the internal state mutex is poisoned.
     fn clear_cache(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.handle_cache.clear();
@@ -755,6 +973,15 @@ impl PlatformDriver for WindowsDriver {
         }
     }
 
+    /// Resolves a [`NodeTarget`] using default [`ActionOptions`] without executing an action.
+    ///
+    /// # Inputs
+    /// - `target`: [`NodeTarget`] (`RefId`, `StableHash`, or `Query`) to resolve.
+    ///
+    /// # Returns
+    /// - `Ok(Some(UiNode))` if the target was found.
+    /// - `Ok(None)` if resolution returned [`OptikosError::ElementNotFound`].
+    /// - `Err(OptikosError)` for any other error (such as stale ref, ambiguity, or mutex error).
     fn resolve_target(&self, target: &NodeTarget) -> OptikosResult<Option<UiNode>> {
         match self.resolve_action_target(target, &ActionOptions::default()) {
             Ok((node, _, _)) => Ok(Some(node)),
@@ -765,6 +992,46 @@ impl PlatformDriver for WindowsDriver {
 }
 
 impl WindowsDriver {
+    /// Dispatches a targeted [`Action`] to its resolved [`UiNode`] and optional live
+    /// `IUIAutomationElement` handle, preferring semantic UIA patterns and falling back to
+    /// Win32 hardware input where permitted.
+    ///
+    /// Behavior by variant:
+    /// - **`Click`**: Attempts `uia_invoke` unless `options.force_hardware` is set; otherwise
+    ///   fails in `semantic_only` mode or left-clicks the verified center.
+    /// - **`DoubleClick` / `RightClick`**: Always performs hardware mouse clicks at the
+    ///   verified center.
+    /// - **`Toggle`**: Returns `NoOpAlreadyInTargetState` if already matching `desired_state`;
+    ///   otherwise tries `uia_toggle` before falling back to a left click.
+    /// - **`Select`**: Returns `NoOpAlreadyInTargetState` if already `SELECTED`; otherwise
+    ///   tries `uia_select` before falling back to a left click.
+    /// - **`Expand` / `Collapse`**: Returns `NoOpAlreadyInTargetState` if already in the
+    ///   requested state; otherwise calls `uia_set_expanded` (requires live COM handle).
+    /// - **`ScrollIntoView` / `RealizeItem`**: Calls `uia_scroll_into_view` /
+    ///   `uia_realize_item` (requires live COM handle).
+    /// - **`SetText` / `AppendText` / `ClearText`**: Delegates to `enter_text` with the node's
+    ///   capabilities and optional center point (requires live COM handle).
+    /// - **`SetRangeValue`**: Calls `uia_set_range_value` (requires live COM handle).
+    /// - **`Scroll`**: Attempts `uia_scroll_container` first, falling back to
+    ///   `send_mouse_wheel` at the node center.
+    /// - **`Focus`**: Returns `NoOpAlreadyInTargetState` if already `FOCUSED`; otherwise calls
+    ///   `SetFocus` (requires live COM handle).
+    /// - **`KeyPress` / `KeyCombo`**: Best-effort `SetFocus` on the target element, then sends
+    ///   the key or chord via `SendInput`.
+    /// - **`DragAndDrop`**: Resolves the destination target, verifies both clickable centers,
+    ///   and executes `send_mouse_drag`.
+    ///
+    /// # Inputs
+    /// - `action`: Targeted [`Action`] to perform.
+    /// - `options`: [`ActionOptions`] controlling hardware fallback, `semantic_only`,
+    ///   `restore_cursor`, and `key_delay_ms`.
+    /// - `node`: Resolved [`UiNode`] metadata (capabilities, bounds, ref ID).
+    /// - `elem_opt`: Optional live `IUIAutomationElement` handle for semantic UIA calls.
+    ///
+    /// # Returns
+    /// - `Ok(ExecutionStatus)` indicating semantic, hardware-fallback, or no-op completion.
+    /// - `Err(OptikosError)` if a required live handle is missing, `semantic_only` blocks
+    ///   fallback, the target is offscreen/occluded, or an underlying API call fails.
     fn dispatch_targeted_action(
         &self,
         action: &Action,
@@ -1017,6 +1284,21 @@ impl WindowsDriver {
         }
     }
 
+    /// Computes and validates the physical screen center point of `node` before sending
+    /// synthetic pointer input.
+    ///
+    /// Rejects nodes that lack bounds, have empty bounds, or carry [`Capabilities::OFFSCREEN`]
+    /// with [`OptikosError::TargetOffscreen`]. Checks `WindowFromPoint` at the center point
+    /// and rejects targets occluded by a higher-integrity (UIPI-blocked) window with
+    /// [`OptikosError::TargetOccluded`].
+    ///
+    /// # Inputs
+    /// - `node`: Target [`UiNode`] whose bounds are to be clicked or dragged.
+    ///
+    /// # Returns
+    /// - `Ok(Point)` containing the validated physical center coordinate.
+    /// - `Err(OptikosError::TargetOffscreen)` if the node has no visible bounds.
+    /// - `Err(OptikosError::TargetOccluded)` if a UIPI-blocked window covers the center point.
     fn verify_clickable_center(&self, node: &UiNode) -> OptikosResult<Point> {
         let Some(bounds) = node.bounds.as_ref() else {
             return Err(OptikosError::TargetOffscreen {
@@ -1054,6 +1336,18 @@ impl WindowsDriver {
     }
 }
 
+/// Realizes a virtualized UI Automation item (such as an off-screen row in a virtual
+/// list or grid) so it becomes fully instantiated in the accessibility tree.
+///
+/// Queries the element's `IUIAutomationVirtualizedItemPattern` via
+/// `GetCurrentPatternAs(UIA_VirtualizedItemPatternId)` and invokes `Realize()`.
+///
+/// # Inputs
+/// - `el`: Live `IUIAutomationElement` reference for the virtualized item.
+///
+/// # Returns
+/// - `Ok(())` once the item has been realized.
+/// - `Err(OptikosError::Driver)` if the pattern is unsupported or `Realize()` fails.
 fn uia_realize_item(el: &IUIAutomationElement) -> OptikosResult<()> {
     let pat: IUIAutomationVirtualizedItemPattern =
         unsafe { el.GetCurrentPatternAs(UIA_VirtualizedItemPatternId) }
@@ -1062,6 +1356,19 @@ fn uia_realize_item(el: &IUIAutomationElement) -> OptikosResult<()> {
         .map_err(|e| OptikosError::Driver(format!("VirtualizedItemPattern::Realize failed: {e}")))
 }
 
+/// Resolves the owning process name for `node` within a captured [`UiSnapshot`].
+///
+/// Finds the first [`WindowContext`] in `snap.windows` whose bounds contain
+/// `node.bounds`. If no window bounds match (or `node.bounds` is `None`), falls back
+/// to the first window in `snap.windows`, or an empty string if the snapshot has no
+/// windows.
+///
+/// # Inputs
+/// - `snap`: Snapshot containing the list of captured [`WindowContext`] entries.
+/// - `node`: Target [`UiNode`] whose owning process name is needed.
+///
+/// # Returns
+/// - Cloned `process_name` of the matching window, or `""` if unavailable.
 fn window_process_for_node(snap: &UiSnapshot, node: &UiNode) -> String {
     snap.windows
         .iter()
@@ -1075,6 +1382,17 @@ fn window_process_for_node(snap: &UiSnapshot, node: &UiNode) -> String {
         .unwrap_or_default()
 }
 
+/// Recursively shifts temporary per-window `node.ref_id` values by `offset` and copies
+/// their associated `IUIAutomationElement` handles from `local_map` into `global_map`.
+///
+/// Prevents temporary ID collisions when combining trees extracted from multiple
+/// windows into a single snapshot before global pruning and final numbering.
+///
+/// # Inputs
+/// - `node`: Root [`UiNode`] of the window subtree to remap in place.
+/// - `offset`: Additive offset applied via `saturating_add` to each node's `ref_id`.
+/// - `local_map`: Per-window map from original temporary ID to live COM element.
+/// - `global_map`: Combined snapshot-wide map receiving handles keyed by remapped ID.
 fn remap_temp_ids(
     node: &mut UiNode,
     offset: u32,
@@ -1092,6 +1410,18 @@ fn remap_temp_ids(
     }
 }
 
+/// Recursively assigns final sequential `@ref_id` values across the pruned tree and
+/// records `(final_ref_id, stable_hash, IUIAutomationElement)` bindings for caching.
+///
+/// Reads each node's temporary ID before overwriting `node.ref_id` with `*next_ref`
+/// (incremented with `saturating_add`), and clones any matching COM handle from
+/// `temp_map` into `bindings`.
+///
+/// # Inputs
+/// - `node`: Root [`UiNode`] of the pruned subtree to number in pre-order.
+/// - `next_ref`: Monotonic counter supplying final snapshot-local `@ref_id` values.
+/// - `temp_map`: Snapshot-wide map of temporary IDs to live `IUIAutomationElement`s.
+/// - `bindings`: Output vector populated with handle bindings for `WinHandleCache`.
 fn bind_final_refs_and_handles(
     node: &mut UiNode,
     next_ref: &mut u32,

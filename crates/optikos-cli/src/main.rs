@@ -1,6 +1,16 @@
+//! Entry point and command dispatcher for the `optikos` CLI executable.
+//!
+//! Coordinates argument parsing, platform driver instantiation, daemon IPC forwarding,
+//! direct local execution (`doctor`, `snapshot`, `query`, `act`, `watch`), and the
+//! Model Context Protocol (MCP) JSON-RPC 2.0 server over `stdio` and SSE.
+
+/// Command-line argument parsing, command definitions, and help text formatting.
 pub mod args;
+/// Background daemon lifecycle management, IPC framing, and client/server commands.
 pub mod daemon;
+/// Platform-specific driver selection and instantiation based on the host OS.
 pub mod dispatch;
+/// Server-Sent Events (SSE) transport layer for the Model Context Protocol (MCP) server.
 pub mod mcp_sse;
 
 use std::env;
@@ -22,6 +32,19 @@ use crate::args::{parse_cli_args, Command, HELP_TEXT};
 use crate::daemon::DaemonCommand;
 use crate::dispatch::create_platform_driver;
 
+/// Entry point for the `optikos` CLI executable.
+///
+/// Delegates execution to [`run`] and translates the resulting [`OptikosResult`]
+/// into a process [`ExitCode`]. On failure, prints a formatted diagnostic message
+/// containing the numeric status code to `stderr` before exiting.
+///
+/// # Inputs
+/// - None directly; reads process arguments and environment via [`run`].
+///
+/// # Returns
+/// - [`ExitCode::SUCCESS`] (`0`) when execution completes without error.
+/// - The numeric status code from [`OptikosError::status_code`] converted to `u8`,
+///   falling back to `10` if the code does not fit in a `u8`.
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -33,6 +56,21 @@ fn main() -> ExitCode {
     }
 }
 
+/// Constructs and initializes a multithreaded Tokio async runtime with all I/O
+/// and timer drivers enabled.
+///
+/// Used by CLI commands that require asynchronous networking, stdio streaming,
+/// signal handling, or timer support (such as the daemon and MCP transports).
+///
+/// # Inputs
+/// - None.
+///
+/// # Returns
+/// - `Ok(tokio::runtime::Runtime)` ready to execute async tasks via `block_on`.
+///
+/// # Errors
+/// - Returns [`OptikosError::Driver`] if the operating system fails to spawn the
+///   runtime threads or initialize the underlying I/O reactor.
 fn build_runtime() -> OptikosResult<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -40,6 +78,25 @@ fn build_runtime() -> OptikosResult<tokio::runtime::Runtime> {
         .map_err(|e| OptikosError::Driver(format!("failed to initialize tokio runtime: {e}")))
 }
 
+/// Parses command-line arguments and dispatches execution for all `optikos` CLI subcommands.
+///
+/// Handles the full command lifecycle across local driver execution and daemon-forwarded
+/// requests, including `help`, `version`, `doctor`, `daemon`, `snapshot`, `query`, `act`,
+/// `watch`, and `mcp` (both stdio and SSE transports).
+///
+/// # Inputs
+/// - None directly; reads process arguments from [`std::env::args`] and delegates parsing
+///   to [`parse_cli_args`].
+///
+/// # Returns
+/// - `Ok(())` when the selected subcommand completes successfully.
+///
+/// # Errors
+/// - Returns [`OptikosError::InvalidArgument`] if CLI arguments are invalid or if `--delta`
+///   is used on `snapshot` without `--daemon`.
+/// - Returns [`OptikosError::Codec`] if JSON serialization or binary frame encoding fails.
+/// - Returns [`OptikosError::Driver`] if driver initialization, runtime creation, daemon RPC,
+///   platform operations, or event stream output fails.
 fn run() -> OptikosResult<()> {
     let cmd = parse_cli_args(env::args())?;
 
@@ -327,6 +384,22 @@ fn run() -> OptikosResult<()> {
     }
 }
 
+/// Writes raw binary output either to a file on disk or directly to `stdout`.
+///
+/// When `out_path` is provided, creates or overwrites the target file with `bytes`.
+/// Otherwise, locks `stdout`, writes the complete byte slice, and flushes the buffer.
+///
+/// # Inputs
+/// - `out_path`: Optional filesystem path to write the binary payload to. When `None`,
+///   output is streamed to `stdout`.
+/// - `bytes`: Raw byte slice (such as an encoded binary snapshot frame) to emit.
+///
+/// # Returns
+/// - `Ok(())` once all bytes have been written and flushed.
+///
+/// # Errors
+/// - Returns [`OptikosError::Driver`] if writing to the file fails or if writing/flushing
+///   `stdout` returns an I/O error.
 fn write_bytes_output(out_path: Option<&str>, bytes: &[u8]) -> OptikosResult<()> {
     if let Some(path) = out_path {
         fs::write(path, bytes)
@@ -340,6 +413,21 @@ fn write_bytes_output(out_path: Option<&str>, bytes: &[u8]) -> OptikosResult<()>
     }
 }
 
+/// Writes UTF-8 text output either to a file on disk or directly to `stdout`.
+///
+/// When `out_path` is provided, creates or overwrites the target file with the UTF-8
+/// byte representation of `text`. Otherwise, prints `text` to `stdout`.
+///
+/// # Inputs
+/// - `out_path`: Optional filesystem path to write the text payload to. When `None`,
+///   output is printed to `stdout`.
+/// - `text`: UTF-8 string slice (such as a rendered snapshot or JSON payload) to emit.
+///
+/// # Returns
+/// - `Ok(())` when the text is successfully written or printed.
+///
+/// # Errors
+/// - Returns [`OptikosError::Driver`] if writing to the specified file fails.
 fn write_text_output(out_path: Option<&str>, text: &str) -> OptikosResult<()> {
     if let Some(path) = out_path {
         fs::write(path, text.as_bytes())
@@ -350,7 +438,24 @@ fn write_text_output(out_path: Option<&str>, text: &str) -> OptikosResult<()> {
     }
 }
 
-/// Minimal Model Context Protocol (MCP) JSON-RPC 2.0 server over `stdio` (SPEC §9.4.A).
+/// Runs the Model Context Protocol (MCP) JSON-RPC 2.0 server over `stdio`.
+///
+/// Initializes the host platform driver and enters a blocking line-by-line loop reading
+/// newline-delimited JSON-RPC requests from `stdin`. Blank lines are skipped, malformed
+/// JSON emits a `-32700` parse error response, and notification messages (where `id` is
+/// null and `method` starts with `"notifications/"`) are silently ignored. All other
+/// requests are delegated to [`handle_mcp_rpc`] and their serialized JSON responses are
+/// written and flushed to `stdout`.
+///
+/// # Inputs
+/// - None directly; consumes newline-delimited JSON-RPC 2.0 frames from `stdin`.
+///
+/// # Returns
+/// - `Ok(())` when `stdin` reaches EOF cleanly.
+///
+/// # Errors
+/// - Returns [`OptikosError::Driver`] if platform driver initialization fails, reading
+///   from `stdin` encounters an I/O error, or writing/flushing responses to `stdout` fails.
 fn run_mcp_stdio_server() -> OptikosResult<()> {
     let driver = create_platform_driver()?;
     let stdin = io::stdin();
@@ -392,7 +497,23 @@ fn run_mcp_stdio_server() -> OptikosResult<()> {
     Ok(())
 }
 
-/// Shared JSON-RPC 2.0 dispatcher used by both `stdio` and `SSE` MCP transports.
+/// Dispatches a single Model Context Protocol (MCP) JSON-RPC 2.0 request to the appropriate handler.
+///
+/// Extracts the request `id` and `method` fields and routes supported methods:
+/// - `"initialize"`: Returns the MCP protocol version (`"2024-11-05"`), tool capabilities,
+///   and `optikos` server metadata (name and package version).
+/// - `"tools/list"`: Returns the JSON schema definitions for the four exposed MCP tools:
+///   `desktop_snapshot`, `desktop_query`, `desktop_act`, and `desktop_watch`.
+/// - `"tools/call"`: Delegates execution of the requested tool to [`handle_mcp_tool_call`].
+/// - Any unrecognized method produces a JSON-RPC `-32601` ("Method not found") error object.
+///
+/// # Inputs
+/// - `driver`: Reference to the active [`PlatformDriver`] implementation used when executing tool calls.
+/// - `req`: Parsed JSON-RPC 2.0 request payload containing `id`, `method`, and optional `params`.
+///
+/// # Returns
+/// - A [`serde_json::Value`] representing the JSON-RPC 2.0 response object containing either
+///   a `result` payload or an `error` object, echoed with the caller's `id` (or `null` if absent).
 fn handle_mcp_rpc(driver: &dyn PlatformDriver, req: &Value) -> Value {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
@@ -476,6 +597,37 @@ fn handle_mcp_rpc(driver: &dyn PlatformDriver, req: &Value) -> Value {
     }
 }
 
+/// Executes an MCP `tools/call` request against the active [`PlatformDriver`] and formats the
+/// outcome as a JSON-RPC 2.0 tool result payload.
+///
+/// Extracts the tool `name` and optional `arguments` object from `params`, dispatches to the
+/// matching tool handler, and wraps either the resulting text or a formatted error message inside
+/// the MCP `content` array with the appropriate `isError` flag:
+/// - `"desktop_snapshot"`: Captures a semantic UI snapshot of the active window (default) or
+///   entire desktop with optional `interactive_only` filtering and `max_tokens` budgeting,
+///   encoded in [`OutputFormat::CompactDsl`] with bounds and hashes included.
+/// - `"desktop_query"`: Parses a `selector` expression via [`SelectorQuery::parse`], queries
+///   matching UI nodes within the specified `scope`, and returns pretty-printed JSON.
+/// - `"desktop_act"`: Parses the `target` via [`NodeTarget::parse`], constructs the requested
+///   [`Action`] (`click`, `double_click`, `right_click`, `set_text` with `clear_first: true`,
+///   `toggle`, `select`, or `focus`), executes it, and returns the pretty-printed outcome JSON.
+/// - `"desktop_watch"`: Subscribes to OS accessibility events filtered by optional `pid`,
+///   collecting up to `max_events` (default `10`, clamped to `1..=512`) within `timeout_ms`
+///   (default `2000`, clamped to `50..=10000`), and returns the collected events as pretty-printed JSON.
+///
+/// # Inputs
+/// - `driver`: Reference to the active [`PlatformDriver`] used to perform UI inspection,
+///   actuation, and event subscription.
+/// - `id`: JSON-RPC 2.0 request identifier echoed in the response envelope.
+/// - `params`: Optional JSON object expected to contain `name` (tool identifier string) and
+///   optional `arguments` (tool-specific parameter object).
+///
+/// # Returns
+/// - A [`serde_json::Value`] representing the JSON-RPC 2.0 response containing `result.content`
+///   with a single `"text"` entry and `result.isError`:
+///   - `isError: false` when the tool executes successfully.
+///   - `isError: true` with `"error[<code>]: <message>"` when parsing, validation, driver
+///     execution, or JSON serialization fails (including unknown tool names or action verbs).
 fn handle_mcp_tool_call(driver: &dyn PlatformDriver, id: &Value, params: Option<&Value>) -> Value {
     let tool_name = params
         .and_then(|p| p.get("name"))
@@ -637,10 +789,29 @@ fn handle_mcp_tool_call(driver: &dyn PlatformDriver, id: &Value, params: Option<
     }
 }
 
+/// Unit tests verifying CLI argument parsing and command construction for `optikos`.
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Verifies that [`parse_cli_args`] correctly parses `snapshot`, `query`, and `act`
+    /// subcommands into their corresponding [`Command`] variants.
+    ///
+    /// Covers three representative CLI invocations:
+    /// - `snapshot` with `--scope desktop`, `--interactive-only`, and `--max-tokens 1024`.
+    /// - `query` with a quoted compound selector expression (`role=Button && name~="Save"`).
+    /// - `act` with the `set-text` verb, a node reference target (`@14`), text payload, and
+    ///   `--mode keys`.
+    ///
+    /// # Inputs
+    /// - None.
+    ///
+    /// # Returns
+    /// - `()` if all three argument sets parse without error and match the expected
+    ///   [`Command::Snapshot`], [`Command::Query`], and [`Command::Act`] variants.
+    ///
+    /// # Panics
+    /// - Panics if [`parse_cli_args`] returns an `Err` or produces an unexpected [`Command`] variant.
     #[test]
     fn parses_cli_snapshot_query_and_act_commands() {
         let cmd = parse_cli_args([

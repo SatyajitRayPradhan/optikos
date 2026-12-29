@@ -1,3 +1,8 @@
+// Build configuration for the `optikos-jvm` Java library bindings (`com.baremetalsystems:0.1.0`).
+//
+// Targets Java 22 (for the Foreign Function & Memory API) and configures JUnit 5 tests with
+// `--enable-native-access=ALL-UNNAMED` so native FFI calls into `optikos-ffi` are permitted.
+
 plugins {
     `java-library`
 }

@@ -1,3 +1,10 @@
+# Cross-OS CI pipeline for `optikos`.
+#
+# Jobs:
+# - `verify`: builds, lints (clippy), and runs unit/golden tests across Windows, Linux, and macOS.
+# - `e2e`: runs headless GUI + accessibility end-to-end tests on Windows and Linux.
+# - `fuzz`: runs a short 15-second nightly libFuzzer smoke check per target on Linux.
+
 name: Cross-OS Workspace CI
 
 on:
@@ -7,12 +14,14 @@ on:
     branches: [ main ]
 
 env:
+  # Keep colored compiler/Clippy diagnostics in CI logs.
   CARGO_TERM_COLOR: always
 
 jobs:
   verify:
     name: Build & Test (${{ matrix.os }})
     strategy:
+      # Run all OS legs to completion so one platform failure doesn't hide others.
       fail-fast: false
       matrix:
         os: [ windows-latest, ubuntu-latest, macos-latest ]
@@ -93,6 +102,8 @@ jobs:
       - name: Build optikos CLI and test fixture
         run: cargo build -p optikos-cli -p optikos-testapp
 
+      # GitHub-hosted Windows runners lack a hardware GPU; drop Mesa software OpenGL DLLs
+      # next to the debug binary so `optikos-testapp` can render headless.
       - name: Install Mesa software OpenGL (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -102,10 +113,13 @@ jobs:
           7z e mesa.7z x64/*.dll -otarget/debug/ -y
           Remove-Item mesa.7z
 
+      # E2E tests are marked `#[ignore]` so `cargo test --workspace` skips them without a display.
       - name: Run E2E fixture test (Windows)
         if: runner.os == 'Windows'
         run: cargo test -p optikos-testapp --test e2e -- --ignored --nocapture
 
+      # Starts a virtual X11 display (`xvfb-run`), D-Bus session, and minimal WM (`openbox`),
+      # then explicitly enables AT-SPI2 flags so AccessKit exposes the accessibility tree.
       - name: Run E2E fixture test (Linux)
         if: runner.os == 'Linux'
         env:
@@ -140,6 +154,7 @@ jobs:
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
 
+      # Quick 15s smoke run per target in `fuzz/` to catch obvious regressions in CI.
       - name: Run fuzz smoke tests (15s per target)
         run: |
           cargo +nightly fuzz run selector_parse -- -max_total_time=15

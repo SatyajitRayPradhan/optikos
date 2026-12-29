@@ -1,11 +1,20 @@
+/**
+ * Node.js/TypeScript MCP client bindings for the Optikos CLI (`optikos mcp`).
+ *
+ * Spawns the `optikos` binary over stdio and speaks newline-delimited JSON-RPC 2.0
+ * to expose MCP lifecycle, tool discovery, and tool execution methods.
+ */
+
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
+/** Numeric output format code matching the Optikos C ABI (`0` = compact DSL, `1` = JSON, `2` = pretty JSON, `3` = binary). */
 export type FormatCode = 0 | 1 | 2 | 3;
 
+/** Configuration options for spawning the `optikos mcp` subprocess. */
 export interface OptikosMcpOptions {
     /** Path to the `optikos` CLI binary. Defaults to `OPTIKOS_BIN` or `target/{release,debug}/optikos(.exe)`. */
     binaryPath?: string;
@@ -15,6 +24,7 @@ export interface OptikosMcpOptions {
     env?: NodeJS.ProcessEnv;
 }
 
+/** Minimal JSON-RPC 2.0 response envelope returned over stdout by `optikos mcp`. */
 interface JsonRpcResponse {
     jsonrpc: "2.0";
     id: number;
@@ -22,6 +32,16 @@ interface JsonRpcResponse {
     error?: { code: number; message: string; data?: unknown };
 }
 
+/**
+ * Locate the compiled `optikos` CLI binary on disk.
+ *
+ * Search order:
+ * 1. `explicitPath` if provided.
+ * 2. `OPTIKOS_BIN` environment variable if set.
+ * 3. Workspace `target/release` and `target/debug` directories.
+ *
+ * @throws If an explicit/environment path does not exist or no binary is found.
+ */
 export function findOptikosBinary(explicitPath?: string): string {
     if (explicitPath) {
         if (existsSync(explicitPath)) return explicitPath;
@@ -48,6 +68,12 @@ export function findOptikosBinary(explicitPath?: string): string {
     );
 }
 
+/**
+ * Stdio JSON-RPC 2.0 client managing an `optikos mcp` child process.
+ *
+ * Correlates concurrent requests by monotonically increasing `id` and rejects all
+ * in-flight promises if the subprocess exits unexpectedly.
+ */
 export class OptikosMcpClient {
     private proc: ChildProcessWithoutNullStreams;
     private rl: readline.Interface;
@@ -57,6 +83,11 @@ export class OptikosMcpClient {
         { resolve: (value: unknown) => void; reject: (reason: Error) => void }
     >();
 
+    /**
+     * Spawn the `optikos` subprocess and attach the stdout line reader and exit handler.
+     *
+     * @param options - Optional binary path, CLI argument overrides, and environment variables.
+     */
     constructor(options: OptikosMcpOptions = {}) {
         const bin = findOptikosBinary(options.binaryPath);
         const args = options.args ?? ["mcp"];
@@ -76,6 +107,7 @@ export class OptikosMcpClient {
         });
     }
 
+    /** Parse a single newline-delimited JSON-RPC response from stdout and settle its pending promise. */
     private handleLine(line: string): void {
         const trimmed = line.trim();
         if (!trimmed) return;
@@ -95,6 +127,12 @@ export class OptikosMcpClient {
         }
     }
 
+    /**
+     * Send a JSON-RPC 2.0 request over stdin and await the matching response.
+     *
+     * @param method - JSON-RPC method name.
+     * @param params - Optional request parameter object.
+     */
     async request(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
         const id = this.nextId++;
         const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n";
@@ -110,6 +148,7 @@ export class OptikosMcpClient {
         });
     }
 
+    /** Perform the MCP `initialize` handshake with the `optikos` server. */
     async initialize(): Promise<unknown> {
         return this.request("initialize", {
             protocolVersion: "2024-11-05",
@@ -118,14 +157,22 @@ export class OptikosMcpClient {
         });
     }
 
+    /** List available MCP tools exposed by the `optikos` server (`tools/list`). */
     async listTools(): Promise<unknown> {
         return this.request("tools/list");
     }
 
+    /**
+     * Invoke an MCP tool on the `optikos` server (`tools/call`).
+     *
+     * @param name - Registered tool name.
+     * @param args - Optional tool argument object.
+     */
     async callTool(name: string, args: Record<string, unknown> = {}): Promise<unknown> {
         return this.request("tools/call", { name, arguments: args });
     }
 
+    /** Close the stdout readline interface and terminate the child process if still running. */
     close(): void {
         this.rl.close();
         if (!this.proc.killed) {

@@ -1,7 +1,29 @@
+//! Compile-time platform driver factory for the `optikos` CLI.
+//!
+//! Selects and instantiates the native operating system implementation of
+//! [`PlatformDriver`] corresponding to the target platform (`windows`, `linux`, or `macos`).
+
 use optikos_core::driver::PlatformDriver;
 use optikos_core::error::OptikosResult;
 
-/// Instantiates the active native OS `PlatformDriver` selected at compile time (SPEC §2.2, §2.3).
+/// Instantiates the native OS [`PlatformDriver`] selected at compile time.
+///
+/// Dispatches via conditional compilation to the platform-specific backend crate:
+/// - **Windows:** Constructs [`optikos_win::WindowsDriver`].
+/// - **Linux:** Constructs [`optikos_linux::LinuxDriver`].
+/// - **macOS:** Constructs [`optikos_mac::MacDriver`].
+///
+/// # Inputs
+/// - None.
+///
+/// # Returns
+/// - `Ok(Box<dyn PlatformDriver>)` containing the initialized native driver instance.
+///
+/// # Errors
+/// - Returns [`OptikosError::UnsupportedOnPlatform`](optikos_core::error::OptikosError::UnsupportedOnPlatform)
+///   when compiled for an operating system other than Windows, Linux, or macOS.
+/// - Propagates any initialization error returned by the selected platform driver's `new()`
+///   constructor.
 pub fn create_platform_driver() -> OptikosResult<Box<dyn PlatformDriver>> {
     #[cfg(windows)]
     {

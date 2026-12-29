@@ -1,3 +1,11 @@
+//! Windows semantic UI Automation action patterns and Win32 hardware input synthesis.
+//!
+//! Provides Tier 1 semantic actions (`InvokePattern`, `LegacyIAccessible`,
+//! `TogglePattern`, `SelectionItemPattern`, `ExpandCollapsePattern`,
+//! `RangeValuePattern`, `ScrollItemPattern`, `ScrollPattern`, and `ValuePattern`),
+//! adaptive 3-tier text entry with password clipboard hygiene and zeroization, and
+//! Win32 clipboard / `SendInput` fallback helpers.
+
 use std::mem::size_of;
 use std::thread;
 use std::time::Duration;
@@ -42,10 +50,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WHEEL_DELTA,
 };
 
-/// `CF_UNICODETEXT` clipboard format constant (`13`).
+/// Win32 clipboard format identifier for null-terminated UTF-16 Unicode text (`13`).
 const CF_UNICODETEXT: u32 = 13;
 
-/// Tier 1 semantic click via `InvokePattern` with `LegacyIAccessible::DoDefaultAction` fallback.
+/// Performs a semantic click via `IUIAutomationInvokePattern::Invoke`, falling back to
+/// `IUIAutomationLegacyIAccessiblePattern::DoDefaultAction` when `InvokePattern` is
+/// unavailable.
+///
+/// # Inputs
+/// - `elem`: Live `IUIAutomationElement` reference to invoke.
+///
+/// # Returns
+/// - `Ok(())` if either `Invoke()` or `DoDefaultAction()` succeeds.
+/// - `Err(OptikosError::Driver)` if neither pattern is supported or the chosen COM
+///   call fails.
 pub fn uia_invoke(elem: &IUIAutomationElement) -> OptikosResult<()> {
     if let Ok(invoke) =
         unsafe { elem.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
@@ -71,7 +89,14 @@ pub fn uia_invoke(elem: &IUIAutomationElement) -> OptikosResult<()> {
     ))
 }
 
-/// Tier 1 semantic toggle via `TogglePattern::Toggle`.
+/// Cycles a toggleable control's state via `IUIAutomationTogglePattern::Toggle`.
+///
+/// # Inputs
+/// - `elem`: Live `IUIAutomationElement` reference for the toggle control.
+///
+/// # Returns
+/// - `Ok(())` once `Toggle()` succeeds.
+/// - `Err(OptikosError::Driver)` if `TogglePattern` is unavailable or `Toggle()` fails.
 pub fn uia_toggle(elem: &IUIAutomationElement) -> OptikosResult<()> {
     let toggle = unsafe {
         elem.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
@@ -82,7 +107,15 @@ pub fn uia_toggle(elem: &IUIAutomationElement) -> OptikosResult<()> {
         .map_err(|e| OptikosError::Driver(format!("TogglePattern::Toggle failed: {e}")))
 }
 
-/// Tier 1 semantic selection via `SelectionItemPattern::Select`.
+/// Selects an item control via `IUIAutomationSelectionItemPattern::Select`.
+///
+/// # Inputs
+/// - `elem`: Live `IUIAutomationElement` reference for the selectable item.
+///
+/// # Returns
+/// - `Ok(())` once `Select()` succeeds.
+/// - `Err(OptikosError::Driver)` if `SelectionItemPattern` is unavailable or
+///   `Select()` fails.
 pub fn uia_select(elem: &IUIAutomationElement) -> OptikosResult<()> {
     let sel = unsafe {
         elem.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
@@ -93,7 +126,16 @@ pub fn uia_select(elem: &IUIAutomationElement) -> OptikosResult<()> {
         .map_err(|e| OptikosError::Driver(format!("SelectionItemPattern::Select failed: {e}")))
 }
 
-/// Tier 1 semantic expand or collapse via `ExpandCollapsePattern`.
+/// Expands or collapses a container control via `IUIAutomationExpandCollapsePattern`.
+///
+/// # Inputs
+/// - `elem`: Live `IUIAutomationElement` reference for the expandable control.
+/// - `expand`: `true` to call `Expand()`; `false` to call `Collapse()`.
+///
+/// # Returns
+/// - `Ok(())` once the requested state transition succeeds.
+/// - `Err(OptikosError::Driver)` if `ExpandCollapsePattern` is unavailable or the COM
+///   call fails.
 pub fn uia_set_expanded(elem: &IUIAutomationElement, expand: bool) -> OptikosResult<()> {
     let pat = unsafe {
         elem.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
@@ -110,7 +152,17 @@ pub fn uia_set_expanded(elem: &IUIAutomationElement, expand: bool) -> OptikosRes
     }
 }
 
-/// Tier 1 semantic numeric range update via `RangeValuePattern::SetValue`.
+/// Sets the numeric value of a slider, spinner, or progress control via
+/// `IUIAutomationRangeValuePattern::SetValue`.
+///
+/// # Inputs
+/// - `elem`: Live `IUIAutomationElement` reference for the range control.
+/// - `value`: Target floating-point value to apply.
+///
+/// # Returns
+/// - `Ok(())` once `SetValue()` succeeds.
+/// - `Err(OptikosError::Driver)` if `RangeValuePattern` is unavailable or `SetValue()`
+///   fails.
 pub fn uia_set_range_value(elem: &IUIAutomationElement, value: f64) -> OptikosResult<()> {
     let pat = unsafe {
         elem.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
@@ -121,7 +173,16 @@ pub fn uia_set_range_value(elem: &IUIAutomationElement, value: f64) -> OptikosRe
         .map_err(|e| OptikosError::Driver(format!("RangeValuePattern::SetValue failed: {e}")))
 }
 
-/// Tier 1 `ScrollItemPattern::ScrollIntoView`.
+/// Scrolls an element into its parent container's visible viewport via
+/// `IUIAutomationScrollItemPattern::ScrollIntoView`.
+///
+/// # Inputs
+/// - `elem`: Live `IUIAutomationElement` reference to reveal.
+///
+/// # Returns
+/// - `Ok(())` once `ScrollIntoView()` succeeds.
+/// - `Err(OptikosError::Driver)` if `ScrollItemPattern` is unavailable or
+///   `ScrollIntoView()` fails.
 pub fn uia_scroll_into_view(elem: &IUIAutomationElement) -> OptikosResult<()> {
     let pat = unsafe {
         elem.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId)
@@ -132,7 +193,21 @@ pub fn uia_scroll_into_view(elem: &IUIAutomationElement) -> OptikosResult<()> {
         .map_err(|e| OptikosError::Driver(format!("ScrollItemPattern::ScrollIntoView failed: {e}")))
 }
 
-/// Tier 1 container scroll via `ScrollPattern::Scroll`.
+/// Scrolls a container element semantically via `IUIAutomationScrollPattern::Scroll`.
+///
+/// Maps `ScrollAmount::Page` to `LargeDecrement` / `LargeIncrement` and all other
+/// amounts to `SmallDecrement` / `SmallIncrement` along the requested axis.
+///
+/// # Inputs
+/// - `elem`: Live `IUIAutomationElement` reference for the scrollable container.
+/// - `direction`: [`ScrollDirection`] (`Up`, `Down`, `Left`, or `Right`).
+/// - `amount`: [`ScrollAmount`] controlling small vs. page scroll steps.
+///
+/// # Returns
+/// - `Ok(true)` if `ScrollPattern` is supported and `Scroll()` succeeds.
+/// - `Ok(false)` if the element does not implement `ScrollPattern` (signaling the
+///   caller to fall back to mouse-wheel input).
+/// - `Err(OptikosError::Driver)` if `Scroll()` fails.
 pub fn uia_scroll_container(
     elem: &IUIAutomationElement,
     direction: ScrollDirection,
@@ -168,8 +243,35 @@ pub fn uia_scroll_container(
     Ok(true)
 }
 
-/// 3-tier adaptive text entry (`SemanticValue` -> `UnicodeKeystrokes` -> `ClipboardPaste`),
-/// enforcing password clipboard hygiene and zeroization (SPEC §6.3, §8.4.A).
+/// Performs adaptive 3-tier text entry (`SemanticValue` -> `UnicodeKeystrokes` ->
+/// `ClipboardPaste`) while enforcing password clipboard hygiene and zeroization.
+///
+/// Behavior:
+/// 1. Wraps password payloads in [`ZeroizingSecret`] and downgrades
+///    `TextEntryMode::ClipboardPaste` to `UnicodeKeystrokes` when
+///    [`Capabilities::PASSWORD`] is set so secrets never touch the OS clipboard.
+/// 2. For `SemanticValue` or `Auto`, attempts `IUIAutomationValuePattern::SetValue`
+///    and verifies readback on non-password fields (so React/Electron inputs that
+///    silently ignore `SetValue` fall back cleanly in `Auto` mode).
+/// 3. For hardware fallback, focuses `elem` (optionally clicking `fallback_click_pt`),
+///    optionally clears existing text with `Ctrl+A` + `Backspace`, and injects via
+///    clipboard paste (for `ClipboardPaste` or non-password `Auto` strings longer than
+///    `256` chars) or Unicode keystrokes.
+///
+/// # Inputs
+/// - `elem`: Live `IUIAutomationElement` reference for the text input.
+/// - `capabilities`: Node [`Capabilities`] (checked for `PASSWORD`).
+/// - `text`: Text payload to enter.
+/// - `clear_first`: Whether to replace existing content rather than appending.
+/// - `entry_mode`: Preferred [`TextEntryMode`] strategy.
+/// - `key_delay_ms`: Delay between synthesized keystrokes in milliseconds.
+/// - `fallback_click_pt`: Optional physical center coordinate clicked before typing if
+///   falling back to hardware input.
+///
+/// # Returns
+/// - `Ok(ExecutionStatus::ExecutedSemantic)` when `ValuePattern::SetValue` succeeded.
+/// - `Ok(ExecutionStatus::ExecutedHardwareFallback)` when typed or pasted via fallback.
+/// - `Err(OptikosError)` if `SemanticValue` fails or hardware input injection errors.
 pub fn enter_text(
     elem: &IUIAutomationElement,
     capabilities: Capabilities,
@@ -256,6 +358,16 @@ pub fn enter_text(
     Ok(ExecutionStatus::ExecutedHardwareFallback)
 }
 
+/// Injects `payload` by temporarily writing it to the Win32 Unicode clipboard, sending
+/// `Ctrl+V`, sleeping `25 ms` for the target app to consume the paste, and restoring
+/// the previous clipboard text if one was saved.
+///
+/// # Inputs
+/// - `payload`: UTF-8 string to paste into the currently focused control.
+///
+/// # Returns
+/// - `Ok(())` if writing and sending `Ctrl+V` succeeded.
+/// - `Err(OptikosError)` if updating the clipboard or dispatching `Ctrl+V` failed.
 fn inject_via_clipboard(payload: &str) -> OptikosResult<()> {
     let previous = read_clipboard_unicode();
     write_clipboard_unicode(payload)?;
@@ -267,6 +379,16 @@ fn inject_via_clipboard(payload: &str) -> OptikosResult<()> {
     paste_res
 }
 
+/// Reads the current `CF_UNICODETEXT` string from the Win32 clipboard, if available.
+///
+/// Opens the clipboard, locks the `HGLOBAL` handle, scans for the terminating UTF-16
+/// null word, converts the slice to an owned `String`, unlocks the memory, and closes
+/// the clipboard.
+///
+/// # Returns
+/// - `Some(String)` containing the current Unicode clipboard text.
+/// - `None` if opening the clipboard, retrieving `CF_UNICODETEXT`, or locking the
+///   global memory handle fails.
 fn read_clipboard_unicode() -> Option<String> {
     unsafe {
         if OpenClipboard(Some(HWND::default())).is_err() {
@@ -293,6 +415,20 @@ fn read_clipboard_unicode() -> Option<String> {
     }
 }
 
+/// Writes a UTF-8 string to the Win32 clipboard as null-terminated `CF_UNICODETEXT`.
+///
+/// Encodes `text` as UTF-16 with a trailing null word, opens and empties the
+/// clipboard, allocates moveable global memory (`GMEM_MOVEABLE`), copies the UTF-16
+/// buffer in, hands ownership to Windows via `SetClipboardData`, and closes the
+/// clipboard.
+///
+/// # Inputs
+/// - `text`: UTF-8 string to place on the clipboard.
+///
+/// # Returns
+/// - `Ok(())` once `SetClipboardData` succeeds.
+/// - `Err(OptikosError::Driver)` if opening the clipboard, allocating/locking global
+///   memory, or setting the clipboard data fails.
 fn write_clipboard_unicode(text: &str) -> OptikosResult<()> {
     let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let byte_len = utf16.len() * size_of::<u16>();
@@ -324,8 +460,18 @@ fn write_clipboard_unicode(text: &str) -> OptikosResult<()> {
     Ok(())
 }
 
-/// Normalizes virtual-desktop physical pixel coordinates `(x, y)` into Windows `[0, 65535]`
-/// absolute `SendInput` space (SPEC §10.1.B).
+/// Normalizes virtual-desktop physical pixel coordinates `(x, y)` into Windows
+/// `[0, 65535]` absolute `SendInput` space.
+///
+/// Queries the virtual-screen origin (`SM_XVIRTUALSCREEN`, `SM_YVIRTUALSCREEN`) and
+/// dimensions (`SM_CXVIRTUALSCREEN`, `SM_CYVIRTUALSCREEN`, floored at `1`), scales
+/// with half-up integer rounding, and clamps both axes to `0..=65_535`.
+///
+/// # Inputs
+/// - `pt`: Physical virtual-desktop coordinate [`Point`].
+///
+/// # Returns
+/// - `(norm_x, norm_y)` tuple ready for `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`.
 #[must_use]
 pub fn to_normalized_virtual_desktop(pt: Point) -> (i32, i32) {
     let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
@@ -340,7 +486,15 @@ pub fn to_normalized_virtual_desktop(pt: Point) -> (i32, i32) {
     (norm_x, norm_y)
 }
 
-/// Moves the hardware cursor to physical screen point `pt`.
+/// Moves the hardware cursor to physical virtual-desktop coordinate `pt` via
+/// `SendInput`.
+///
+/// # Inputs
+/// - `pt`: Target physical screen coordinate [`Point`].
+///
+/// # Returns
+/// - `Ok(())` if the move event is dispatched successfully.
+/// - `Err(OptikosError::Driver)` if `SendInput` does not dispatch the event.
 pub fn send_mouse_move(pt: Point) -> OptikosResult<()> {
     let (nx, ny) = to_normalized_virtual_desktop(pt);
     let input = make_mouse_input(
@@ -352,8 +506,24 @@ pub fn send_mouse_move(pt: Point) -> OptikosResult<()> {
     dispatch_inputs(&[input])
 }
 
-/// Synthesizes a hardware mouse click (`click_count` = 1 or 2) at `pt`, optionally restoring
-/// the prior cursor position afterward (SPEC §6.2.B).
+/// Synthesizes a hardware mouse click (`click_count` = 1 or 2) at `pt`, optionally
+/// restoring the prior cursor position afterward.
+///
+/// Moves the cursor to the normalized virtual-desktop position of `pt`, appends
+/// `click_count.max(1)` button down/up pairs for `button`, dispatches them in a single
+/// `SendInput` batch, and restores the saved cursor position via `SetCursorPos` when
+/// `restore_cursor` is `true`.
+///
+/// # Inputs
+/// - `pt`: Target physical screen coordinate [`Point`].
+/// - `button`: [`MouseButton`] (`Left`, `Right`, or `Middle`) to click.
+/// - `click_count`: Number of clicks to synthesize (floored at `1`).
+/// - `restore_cursor`: If `true`, attempts to restore the cursor to its previous
+///   position after the click batch is dispatched.
+///
+/// # Returns
+/// - `Ok(())` once all mouse events are dispatched.
+/// - `Err(OptikosError::Driver)` if `SendInput` dispatches fewer events than expected.
 pub fn send_mouse_click(
     pt: Point,
     button: MouseButton,
@@ -392,7 +562,20 @@ pub fn send_mouse_click(
     Ok(())
 }
 
-/// Synthesizes a drag-and-drop gesture from `start` to `end`.
+/// Synthesizes a hardware drag-and-drop gesture from `start` to `end` using `button`.
+///
+/// Dispatches an absolute move and button-down event at `start`, sleeps `20 ms` so the
+/// target application registers the drag grab, then dispatches an absolute move and
+/// button-up event at `end`.
+///
+/// # Inputs
+/// - `start`: Starting physical screen coordinate [`Point`].
+/// - `end`: Ending physical screen coordinate [`Point`].
+/// - `button`: [`MouseButton`] held during the drag.
+///
+/// # Returns
+/// - `Ok(())` once both down and up batches succeed.
+/// - `Err(OptikosError::Driver)` if either `SendInput` batch fails.
 pub fn send_mouse_drag(start: Point, end: Point, button: MouseButton) -> OptikosResult<()> {
     let (sx, sy) = to_normalized_virtual_desktop(start);
     let (ex, ey) = to_normalized_virtual_desktop(end);
@@ -414,7 +597,22 @@ pub fn send_mouse_drag(start: Point, end: Point, button: MouseButton) -> Optikos
     ])
 }
 
-/// Synthesizes a hardware mouse wheel scroll at `pt`.
+/// Synthesizes a hardware mouse-wheel scroll event, optionally moving the cursor to
+/// `pt` first.
+///
+/// Maps `ScrollAmount::Page` to `3 * WHEEL_DELTA`, `Line` to `WHEEL_DELTA`, and
+/// `Pixels(px)` to `px.max(1)`. Uses `MOUSEEVENTF_WHEEL` for vertical scrolling and
+/// `MOUSEEVENTF_HWHEEL` for horizontal scrolling.
+///
+/// # Inputs
+/// - `pt`: Optional physical screen coordinate [`Point`] to move the cursor to before
+///   scrolling.
+/// - `direction`: [`ScrollDirection`] (`Up`, `Down`, `Left`, or `Right`).
+/// - `amount`: [`ScrollAmount`] specifying scroll magnitude.
+///
+/// # Returns
+/// - `Ok(())` once the wheel event is dispatched.
+/// - `Err(OptikosError::Driver)` if moving or scrolling fails.
 pub fn send_mouse_wheel(
     pt: Option<Point>,
     direction: ScrollDirection,
@@ -440,7 +638,19 @@ pub fn send_mouse_wheel(
     dispatch_inputs(&[make_mouse_input(0, 0, delta, flag)])
 }
 
-/// Synthesizes arbitrary UTF-16 text via `KEYEVENTF_UNICODE` events.
+/// Synthesizes arbitrary UTF-16 text by sending `KEYEVENTF_UNICODE` down/up event
+/// pairs for each UTF-16 code unit in `text`.
+///
+/// Clamps `key_delay_ms` to at most `100 ms` and sleeps between code units when
+/// non-zero.
+///
+/// # Inputs
+/// - `text`: UTF-8 string encoded to UTF-16 code units and typed sequentially.
+/// - `key_delay_ms`: Inter-keystroke delay in milliseconds (clamped to `0..=100`).
+///
+/// # Returns
+/// - `Ok(())` once every code unit has been dispatched.
+/// - `Err(OptikosError::Driver)` if any `SendInput` call fails.
 pub fn send_unicode_string(text: &str, key_delay_ms: u64) -> OptikosResult<()> {
     let delay = key_delay_ms.min(100);
     for unit in text.encode_utf16() {
@@ -454,12 +664,33 @@ pub fn send_unicode_string(text: &str, key_delay_ms: u64) -> OptikosResult<()> {
     Ok(())
 }
 
-/// Dispatches a single key press with optional modifiers.
+/// Dispatches a single key press with optional modifiers by delegating to
+/// [`send_key_chord`].
+///
+/// # Inputs
+/// - `key`: [`KeyCode`] to press and release.
+/// - `modifiers`: [`ModifierMask`] held during the press.
+///
+/// # Returns
+/// - `Ok(())` once the key chord is dispatched.
+/// - `Err(OptikosError)` if `key` is unsupported or `SendInput` fails.
 pub fn send_key_press(key: KeyCode, modifiers: ModifierMask) -> OptikosResult<()> {
     send_key_chord(key, modifiers)
 }
 
-/// Dispatches a full `modifiers down -> key down -> key up -> modifiers up` chord.
+/// Dispatches a full `modifiers down -> key down -> key up -> modifiers up` keyboard
+/// chord in a single `SendInput` batch.
+///
+/// Releases modifier keys in reverse order of press.
+///
+/// # Inputs
+/// - `key`: Primary [`KeyCode`] to tap while modifiers are held.
+/// - `modifiers`: [`ModifierMask`] specifying modifier keys to hold.
+///
+/// # Returns
+/// - `Ok(())` once the chord is dispatched.
+/// - `Err(OptikosError::InvalidArgument)` if `key` cannot be mapped to a virtual key.
+/// - `Err(OptikosError::Driver)` if `SendInput` fails.
 pub fn send_key_chord(key: KeyCode, modifiers: ModifierMask) -> OptikosResult<()> {
     let mod_vks = modifier_virtual_keys(modifiers);
     let (vk, extended) = map_key_code_to_vk(&key)?;
@@ -477,12 +708,29 @@ pub fn send_key_chord(key: KeyCode, modifiers: ModifierMask) -> OptikosResult<()
     dispatch_inputs(&inputs)
 }
 
-/// Holds or releases a single key (`KeyDown` / `KeyUp`).
+/// Holds down or releases a single keyboard key (`KeyDown` / `KeyUp`).
+///
+/// # Inputs
+/// - `key`: [`KeyCode`] to press or release.
+/// - `key_up`: `false` for key-down; `true` for key-up.
+///
+/// # Returns
+/// - `Ok(())` once the event is dispatched.
+/// - `Err(OptikosError::InvalidArgument)` if `key` cannot be mapped to a virtual key.
+/// - `Err(OptikosError::Driver)` if `SendInput` fails.
 pub fn send_key_edge(key: KeyCode, key_up: bool) -> OptikosResult<()> {
     let (vk, extended) = map_key_code_to_vk(&key)?;
     dispatch_inputs(&[make_vk_input(vk, key_up, extended)])
 }
 
+/// Converts a [`ModifierMask`] into the corresponding ordered list of Win32 virtual
+/// key codes (`VK_CONTROL`, `VK_MENU`, `VK_SHIFT`, `VK_LWIN`).
+///
+/// # Inputs
+/// - `modifiers`: [`ModifierMask`] bitflags.
+///
+/// # Returns
+/// - `Vec<VIRTUAL_KEY>` containing the active modifier virtual keys.
 fn modifier_virtual_keys(modifiers: ModifierMask) -> Vec<VIRTUAL_KEY> {
     let mut vks = Vec::with_capacity(4);
     if modifiers.contains(ModifierMask::CTRL) {
@@ -500,6 +748,19 @@ fn modifier_virtual_keys(modifiers: ModifierMask) -> Vec<VIRTUAL_KEY> {
     vks
 }
 
+/// Maps a canonical [`KeyCode`] to its Win32 `VIRTUAL_KEY` code and extended-key flag.
+///
+/// Handles navigation/editing keys, `F1`–`F12`, ASCII alphanumeric characters
+/// (uppercased), and named `"insert"`. Returns [`OptikosError::InvalidArgument`] for
+/// unsupported characters or variants.
+///
+/// # Inputs
+/// - `key`: [`KeyCode`] reference to translate.
+///
+/// # Returns
+/// - `Ok((vk, is_extended))` where `is_extended` indicates whether
+///   `KEYEVENTF_EXTENDEDKEY` should be set.
+/// - `Err(OptikosError::InvalidArgument)` if `key` has no virtual-key mapping.
 fn map_key_code_to_vk(key: &KeyCode) -> OptikosResult<(VIRTUAL_KEY, bool)> {
     let pair = match key {
         KeyCode::Enter => (VK_RETURN, false),
@@ -548,6 +809,17 @@ fn map_key_code_to_vk(key: &KeyCode) -> OptikosResult<(VIRTUAL_KEY, bool)> {
     Ok(pair)
 }
 
+/// Constructs a Win32 `INPUT` struct wrapping a `MOUSEINPUT` payload with `time = 0`
+/// and `dwExtraInfo = 0`.
+///
+/// # Inputs
+/// - `dx`: Absolute normalized X coordinate or relative delta.
+/// - `dy`: Absolute normalized Y coordinate or relative delta.
+/// - `mouse_data`: Wheel delta or X-button identifier depending on `flags`.
+/// - `flags`: `MOUSE_EVENT_FLAGS` describing the mouse action.
+///
+/// # Returns
+/// - Populated `INPUT` struct ready for `SendInput`.
 fn make_mouse_input(
     dx: i32,
     dy: i32,
@@ -569,6 +841,18 @@ fn make_mouse_input(
     }
 }
 
+/// Constructs a Win32 `INPUT` struct wrapping a virtual-key `KEYBDINPUT` payload.
+///
+/// Sets `KEYEVENTF_KEYUP` when `key_up` is `true` and `KEYEVENTF_EXTENDEDKEY` when
+/// `extended` is `true`.
+///
+/// # Inputs
+/// - `vk`: Win32 `VIRTUAL_KEY` code.
+/// - `key_up`: `true` to emit a key-release event; `false` for key-press.
+/// - `extended`: `true` for extended navigation/editing keys.
+///
+/// # Returns
+/// - Populated `INPUT` struct ready for `SendInput`.
 fn make_vk_input(vk: VIRTUAL_KEY, key_up: bool, extended: bool) -> INPUT {
     let mut flags = KEYBD_EVENT_FLAGS(0);
     if key_up {
@@ -591,6 +875,15 @@ fn make_vk_input(vk: VIRTUAL_KEY, key_up: bool, extended: bool) -> INPUT {
     }
 }
 
+/// Constructs a Win32 `INPUT` struct wrapping a `KEYEVENTF_UNICODE` scan-code event
+/// for a single UTF-16 code unit.
+///
+/// # Inputs
+/// - `scan_unit`: UTF-16 code unit placed in `wScan`.
+/// - `key_up`: `true` to emit a key-release event; `false` for key-press.
+///
+/// # Returns
+/// - Populated `INPUT` struct ready for `SendInput`.
 fn make_unicode_key_input(scan_unit: u16, key_up: bool) -> INPUT {
     let mut flags = KEYEVENTF_UNICODE;
     if key_up {
@@ -610,6 +903,18 @@ fn make_unicode_key_input(scan_unit: u16, key_up: bool) -> INPUT {
     }
 }
 
+/// Dispatches a slice of Win32 `INPUT` events via `SendInput` and verifies that all
+/// events were accepted by the OS.
+///
+/// Returns `Ok(())` immediately for an empty slice.
+///
+/// # Inputs
+/// - `inputs`: Slice of `INPUT` structs to inject atomically.
+///
+/// # Returns
+/// - `Ok(())` if `SendInput` dispatched every event in `inputs`.
+/// - `Err(OptikosError::Driver)` if fewer events were dispatched (typically due to UIPI
+///   blocking injection into a higher-integrity window).
 fn dispatch_inputs(inputs: &[INPUT]) -> OptikosResult<()> {
     if inputs.is_empty() {
         return Ok(());

@@ -1,3 +1,11 @@
+//! Mapping from Windows UI Automation control types and cached patterns to canonical
+//! `optikos_core` roles, capabilities, and typed node values.
+//!
+//! Translates native `UIA_CONTROLTYPE_ID` constants via [`map_control_type_to_role`],
+//! exposes diagnostic names via [`native_control_type_name`], and extracts
+//! [`ExtractedPatterns`] from cache-hydrated `IUIAutomationElement` handles with
+//! immediate password redaction.
+
 #![allow(non_upper_case_globals)]
 
 use optikos_core::capabilities::Capabilities;
@@ -27,7 +35,18 @@ use windows::Win32::UI::Accessibility::{
     UIA_WindowControlTypeId,
 };
 
-/// Maps a native Windows `UIA_CONTROLTYPE_ID` to Optikos's canonical `Role` taxonomy (SPEC §3.1).
+/// Maps a native Windows `UIA_CONTROLTYPE_ID` to Optikos's canonical [`Role`] taxonomy.
+///
+/// Uses `is_multiline` to distinguish single-line `Role::TextField` from multi-line
+/// `Role::TextArea` when `control_type` is `UIA_EditControlTypeId`. Unrecognized or
+/// `UIA_CustomControlTypeId` values map to `Role::Unknown`.
+///
+/// # Inputs
+/// - `control_type`: Native `UIA_CONTROLTYPE_ID` reported by UI Automation.
+/// - `is_multiline`: `true` if an `Edit` control supports multi-line text.
+///
+/// # Returns
+/// - Corresponding canonical [`Role`] variant.
 #[must_use]
 pub fn map_control_type_to_role(control_type: UIA_CONTROLTYPE_ID, is_multiline: bool) -> Role {
     match control_type {
@@ -84,7 +103,15 @@ pub fn map_control_type_to_role(control_type: UIA_CONTROLTYPE_ID, is_multiline: 
     }
 }
 
-/// Human-readable diagnostic name for a native `UIA_CONTROLTYPE_ID` stored in `PlatformMeta`.
+/// Returns a human-readable diagnostic string for a native `UIA_CONTROLTYPE_ID`
+/// stored in `PlatformMeta::native_role`.
+///
+/// # Inputs
+/// - `control_type`: Native `UIA_CONTROLTYPE_ID` reported by UI Automation.
+///
+/// # Returns
+/// - Static name such as `"UIA_Button"` or `"UIA_Edit"`, or `"UIA_Unknown"` for
+///   unmapped IDs.
 #[must_use]
 pub fn native_control_type_name(control_type: UIA_CONTROLTYPE_ID) -> &'static str {
     match control_type {
@@ -133,15 +160,47 @@ pub fn native_control_type_name(control_type: UIA_CONTROLTYPE_ID) -> &'static st
     }
 }
 
-/// Extracted capabilities and typed value produced from a cached `IUIAutomationElement`.
+/// Capabilities bitflags and optional typed [`NodeValue`] extracted from a cached
+/// `IUIAutomationElement` by [`extract_cached_patterns`].
 #[derive(Debug, Clone)]
 pub struct ExtractedPatterns {
     pub capabilities: Capabilities,
     pub value: Option<NodeValue>,
 }
 
-/// Inspects cached UIA patterns on `elem` to populate `Capabilities` and typed `NodeValue`,
-/// enforcing immediate password redaction when `is_password` is true (SPEC §1.2.4, §3.2, §3.3.B).
+/// Inspects cached UIA patterns on `elem` to populate [`Capabilities`] and a typed
+/// [`NodeValue`], enforcing immediate password redaction when `is_password` is `true`.
+///
+/// Extraction rules:
+/// - **Core flags**: Inserts `DISABLED`, `OFFSCREEN`, `FOCUSABLE`, `FOCUSED`, and
+///   `PASSWORD` directly from the supplied booleans.
+/// - **`InvokePattern`**: Inserts `CLICKABLE`.
+/// - **`TogglePattern`**: Inserts `TOGGLEABLE`, plus `CHECKED` or `INDETERMINATE`,
+///   and sets `value` to `NodeValue::Toggle`.
+/// - **`SelectionItemPattern`**: Inserts `SELECTABLE`, plus `SELECTED` when selected.
+/// - **`ExpandCollapsePattern`**: Inserts `EXPANDABLE`, plus `EXPANDED` for
+///   `Expanded` or `PartiallyExpanded` states.
+/// - **`ValuePattern`**: Inserts `READONLY` or `EDITABLE`. Always redacts `value` to
+///   [`REDACTED_VALUE`] if `is_password` is `true`; otherwise populates
+///   `NodeValue::text` when non-empty or for text/combo input roles.
+/// - **`RangeValuePattern`**: Inserts `RANGE_VALUE` and sets `value` to
+///   `NodeValue::Range` with optional `step` (`CachedSmallChange`).
+/// - **`ScrollPattern` / `ScrollItemPattern`**: Inserts `SCROLLABLE`.
+/// - **`VirtualizedItemPattern`**: Inserts `VIRTUALIZED`.
+/// - **Role fallback**: Inserts `CLICKABLE` for `Button`, `SplitButton`, `Link`,
+///   `MenuItem`, and `Tab` even if `InvokePattern` is absent.
+///
+/// # Inputs
+/// - `elem`: Cache-hydrated `IUIAutomationElement` to inspect.
+/// - `role`: Canonical [`Role`] already mapped for `elem`.
+/// - `is_enabled`: Cached `IsEnabled` property value.
+/// - `is_offscreen`: Cached `IsOffscreen` property value.
+/// - `is_focusable`: Cached `IsKeyboardFocusable` property value.
+/// - `has_focus`: Cached `HasKeyboardFocus` property value.
+/// - `is_password`: Cached `IsPassword` property value.
+///
+/// # Returns
+/// - [`ExtractedPatterns`] holding the derived `capabilities` and optional `value`.
 #[must_use]
 pub fn extract_cached_patterns(
     elem: &IUIAutomationElement,

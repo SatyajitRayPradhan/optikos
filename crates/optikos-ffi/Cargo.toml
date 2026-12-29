@@ -1,3 +1,5 @@
+# Package manifest for `optikos-ffi`, the C-ABI foreign function interface crate.
+# Inherits shared workspace metadata (version, edition, authors, license, repository).
 [package]
 name = "optikos-ffi"
 version.workspace = true
@@ -6,14 +8,20 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 
+# Exports the library as `optikos` across three target types:
+# - `cdylib`: dynamic shared library (.dll / .so / .dylib) for C, Python, Node, and JVM FFI
+# - `staticlib`: static archive (.lib / .a) for embedding in native C/C++ binaries
+# - `rlib`: standard Rust library target for internal workspace linking and tests
 [lib]
 name = "optikos"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
+# Platform-agnostic core engine and JSON serialization dependencies.
 [dependencies]
 optikos-core = { path = "../optikos-core" }
 serde_json.workspace = true
 
+# Platform-specific native accessibility driver backends selected at compile time.
 [target.'cfg(windows)'.dependencies]
 optikos-win = { path = "../optikos-win" }
 
@@ -23,5 +31,6 @@ optikos-linux = { path = "../optikos-linux" }
 [target.'cfg(target_os = "macos")'.dependencies]
 optikos-mac = { path = "../optikos-mac" }
 
+# Build-time dependency used by `build.rs` to generate C/C++ headers (`optikos.h`).
 [build-dependencies]
 cbindgen.workspace = true

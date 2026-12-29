@@ -1,3 +1,9 @@
+//! Semantic (`AXUIElement`) and hardware (`CGEvent`) action execution for macOS.
+//!
+//! Provides a thread-safe global [`MacHandleCache`] for retaining live `AXUIElementRef`
+//! handles across repeated actions, plus macOS action dispatch, clipboard pasting, and
+//! window management helpers. Compiled exclusively on `target_os = "macos"`.
+
 #![cfg(target_os = "macos")]
 
 use std::collections::HashMap;
@@ -33,17 +39,36 @@ use crate::tree::{
     activate_electron_ax, enumerate_windows, frontmost_app_pid, is_electron_or_chromium_app,
 };
 
-/// Thread-safe cache of retained `AXUIElementRef` handles keyed by `UiNode::stable_hash`
-/// so repeated semantic actions reuse live references instead of re-hit-testing.
+/// Thread-safe cache of retained `AXUIElementRef` handles keyed by
+/// [`UiNode::stable_hash`] so repeated semantic actions reuse live references instead
+/// of re-hit-testing.
 #[derive(Default)]
 pub struct MacHandleCache {
+    /// Map of deterministic `stable_hash` fingerprints to CoreFoundation-retained
+    /// `AXUIElementRef` wrappers.
     handles: HashMap<u64, CfRef>,
 }
 
-// `AXUIElementRef` is CoreFoundation-retained and macOS AX calls are thread-safe IPC.
+/// Marks [`MacHandleCache`] as [`Send`] so retained handles can be transferred across
+/// threads.
+///
+/// # Safety
+/// `AXUIElementRef` is CoreFoundation-retained via `CFRetain`/`CFRelease`, and macOS
+/// Accessibility (`AXUIElement`) IPC calls are safe to invoke from any thread.
 unsafe impl Send for MacHandleCache {}
 
 impl MacHandleCache {
+    /// Returns a newly retained [`CfRef`] handle for `stable_hash`, if present in the cache.
+    ///
+    /// Calls `CFRetain` on the stored pointer so the caller owns an independent reference
+    /// count.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`MacHandleCache`] instance.
+    /// - `stable_hash`: Deterministic 64-bit node fingerprint to look up.
+    ///
+    /// # Returns
+    /// - `Some(CfRef)` with an incremented retain count, or `None` if not cached.
     #[must_use]
     pub fn get(&self, stable_hash: u64) -> Option<CfRef> {
         let existing = self.handles.get(&stable_hash)?;
@@ -52,6 +77,14 @@ impl MacHandleCache {
     }
 
     /// Inserts a retained `AXUIElementRef` handle keyed by `stable_hash`.
+    ///
+    /// No-ops when `elem` is null. Otherwise calls `CFRetain` and stores the wrapped
+    /// [`CfRef`], replacing any prior entry for `stable_hash`.
+    ///
+    /// # Inputs
+    /// - `&mut self`: The [`MacHandleCache`] instance.
+    /// - `stable_hash`: Deterministic 64-bit node fingerprint.
+    /// - `elem`: Raw `AXUIElementRef` to retain and cache.
     ///
     /// # Safety
     /// `elem` must be either null or a valid CoreFoundation `AXUIElementRef`.
@@ -65,21 +98,41 @@ impl MacHandleCache {
         }
     }
 
+    /// Removes and drops the cached `AXUIElementRef` handle for `stable_hash`, if present.
+    ///
+    /// # Inputs
+    /// - `&mut self`: The [`MacHandleCache`] instance.
+    /// - `stable_hash`: Deterministic 64-bit node fingerprint to evict.
     pub fn remove(&mut self, stable_hash: u64) {
         self.handles.remove(&stable_hash);
     }
 
+    /// Evicts and releases all cached `AXUIElementRef` handles.
+    ///
+    /// # Inputs
+    /// - `&mut self`: The [`MacHandleCache`] instance.
     pub fn clear(&mut self) {
         self.handles.clear();
     }
 }
 
+/// Returns a reference to the process-wide `Mutex<MacHandleCache>`, lazily initialized
+/// via [`OnceLock`].
+///
+/// # Returns
+/// - Static reference to the global synchronized [`MacHandleCache`].
 fn global_handle_cache() -> &'static Mutex<MacHandleCache> {
     static CACHE: OnceLock<Mutex<MacHandleCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(MacHandleCache::default()))
 }
 
-/// Inserts a retained `AXUIElementRef` into the global `MacHandleCache`.
+/// Inserts a retained `AXUIElementRef` into the global [`MacHandleCache`].
+///
+/// Silently ignores a poisoned mutex.
+///
+/// # Inputs
+/// - `stable_hash`: Deterministic 64-bit node fingerprint.
+/// - `elem`: Raw `AXUIElementRef` to retain and cache.
 ///
 /// # Safety
 /// `elem` must be either null or a valid CoreFoundation `AXUIElementRef`.
@@ -89,14 +142,52 @@ pub unsafe fn cache_mac_handle(stable_hash: u64, elem: AXUIElementRef) {
     }
 }
 
-/// Clears all cached `AXUIElementRef` handles (called alongside snapshot cache invalidation).
+/// Clears all cached `AXUIElementRef` handles from the global [`MacHandleCache`].
+///
+/// Typically called alongside snapshot cache invalidation. Silently ignores a poisoned
+/// mutex.
 pub fn clear_mac_handle_cache() {
     if let Ok(mut cache) = global_handle_cache().lock() {
         cache.clear();
     }
 }
 
-/// Dispatches an `Action` against the macOS Accessibility (`AXUIElement`) or Quartz (`CGEvent`) layer.
+/// Dispatches an [`Action`] against the macOS Accessibility (`AXUIElement`) or Quartz
+/// (`CGEvent`) layer, preferring semantic accessibility actions before falling back to
+/// hardware input unless `force_hardware` is set.
+///
+/// Resolves target nodes through `resolve_node`, enforces enabled and read-only state
+/// checks, and returns early with [`ExecutionStatus::NoOpAlreadyInTargetState`] when
+/// `Toggle`, `Select`, `Expand`, or `Collapse` targets already match the desired state.
+///
+/// Key behavior by action group:
+/// - **Pointer / selection**: `Click`, `Toggle`, `RightClick`, `Select`, `Expand`, and
+///   `Collapse` attempt semantic `AXUIElement` actions/attributes (`AXPress`, `AXShowMenu`,
+///   `AXSelected`, `AXExpanded`) and fall back to Quartz `CGEvent` clicks; `DoubleClick`,
+///   `MouseMove`, `MouseClickAt`, and `DragAndDrop` always use `CGEvent`.
+/// - **Text / range**: `SetText`, `AppendText`, and `ClearText` delegate to
+///   `dispatch_set_text` (rejecting `Capabilities::READONLY`); `SetRangeValue` writes
+///   `AXValue` directly as `f64`.
+/// - **Scroll / focus / keyboard**: `ScrollIntoView` invokes `AXScrollToVisible`; `Focus`
+///   calls `focus_node`; `Scroll` posts pixel wheel events (`Line = 36`, `Page = 320`);
+///   `KeyPress`, `KeyCombo`, `KeyDown`, and `KeyUp` post `CGEvent` keyboard events.
+/// - **Window lifecycle**: `ActivateWindow`, `MinimizeWindow`, `MaximizeWindow`,
+///   `RestoreWindow`, and `CloseWindow` locate the matching window PID, apply a `0.25 s`
+///   messaging timeout, activate AX on Electron/Chromium apps when needed, and manipulate
+///   `AXFocusedWindow` (`AXRaise`, `AXMain`, `AXMinimized`, `AXFullScreen`, or
+///   `AXCloseButton`).
+///
+/// # Inputs
+/// - `action`: The [`Action`] variant to execute.
+/// - `force_hardware`: When `true`, skips semantic `AXUIElement` paths for actions that
+///   support hardware fallback.
+/// - `resolve_node`: Closure resolving a [`NodeTarget`] into a live [`UiNode`].
+///
+/// # Returns
+/// - `Ok(ActionOutcome)` reporting execution status, optional resolved target info, and
+///   elapsed time in milliseconds.
+/// - `Err(OptikosError)` on target resolution failure, invalid control state, missing
+///   bounds, unsupported action variant, or underlying `AXUIElement`/`CGEvent` error.
 pub fn execute_mac_action(
     action: &Action,
     force_hardware: bool,
@@ -554,6 +645,16 @@ pub fn execute_mac_action(
     }
 }
 
+/// Constructs an [`ActionOutcome`] populated with the resolved node's `ref_id`,
+/// `stable_hash`, execution `status`, and elapsed time since `start`.
+///
+/// # Inputs
+/// - `node`: Target [`UiNode`] on which the action was executed.
+/// - `status`: Resulting [`ExecutionStatus`].
+/// - `start`: [`Instant`] captured at the beginning of action dispatch.
+///
+/// # Returns
+/// - Populated [`ActionOutcome`] with `elapsed_ms` truncated to `u64`.
 fn build_outcome(node: &UiNode, status: ExecutionStatus, start: Instant) -> ActionOutcome {
     ActionOutcome {
         status,
@@ -565,6 +666,15 @@ fn build_outcome(node: &UiNode, status: ExecutionStatus, start: Instant) -> Acti
     }
 }
 
+/// Verifies that `node` does not carry [`Capabilities::DISABLED`].
+///
+/// # Inputs
+/// - `node`: Target [`UiNode`] to validate.
+/// - `action_name`: Human-readable action verb included in error diagnostics.
+///
+/// # Returns
+/// - `Ok(())` if the node is enabled.
+/// - `Err(OptikosError::InvalidControlState)` if the node is disabled.
 fn ensure_enabled(node: &UiNode, action_name: &str) -> OptikosResult<()> {
     if node.capabilities.contains(Capabilities::DISABLED) {
         return Err(OptikosError::InvalidControlState {
@@ -577,6 +687,15 @@ fn ensure_enabled(node: &UiNode, action_name: &str) -> OptikosResult<()> {
     Ok(())
 }
 
+/// Extracts the center [`Point`] of `node`'s screen bounding box.
+///
+/// # Inputs
+/// - `node`: Target [`UiNode`] whose bounds are required.
+/// - `action_name`: Human-readable action verb included in error diagnostics.
+///
+/// # Returns
+/// - `Ok(Point)` containing `(center_x, center_y)`.
+/// - `Err(OptikosError::InvalidControlState)` if `node.bounds` is `None`.
 fn require_center(node: &UiNode, action_name: &str) -> OptikosResult<Point> {
     node.bounds
         .map(|b| Point {
@@ -591,6 +710,20 @@ fn require_center(node: &UiNode, action_name: &str) -> OptikosResult<Point> {
         })
 }
 
+/// Triggers a semantic `AXPress` or `AXConfirm` action on `node`, falling back to a
+/// Quartz `CGEvent` mouse click at the node's center if `force_hardware` is set or
+/// semantic invocation fails.
+///
+/// # Inputs
+/// - `node`: Target [`UiNode`].
+/// - `force_hardware`: When `true`, skips `AXUIElement` actions and clicks directly.
+/// - `button`: [`MouseButton`] used on hardware fallback.
+/// - `clicks`: Number of clicks used on hardware fallback.
+///
+/// # Returns
+/// - `Ok(false)` when executed semantically via `AXUIElement`.
+/// - `Ok(true)` when executed via Quartz hardware fallback.
+/// - `Err(OptikosError)` if hardware fallback fails or bounds are missing.
 fn dispatch_press_or_click(
     node: &UiNode,
     force_hardware: bool,
@@ -611,6 +744,26 @@ fn dispatch_press_or_click(
     Ok(true)
 }
 
+/// Writes `text` into `node` using the requested [`TextEntryMode`], enforcing the
+/// policy block against `ClipboardPaste` on [`Capabilities::PASSWORD`] fields.
+///
+/// When `!force_hardware` and `mode` is `Auto` or `SemanticValue`, attempts to mutate
+/// `AXValue` directly. If `SemanticValue` fails, returns
+/// [`OptikosError::UnsupportedOnPlatform`]. Otherwise focuses the node, optionally
+/// clears existing text via `Cmd+A` (`0x00`) and `Delete` (`0x33`), and enters text via
+/// `clipboard_paste_text` or `post_unicode_string`.
+///
+/// # Inputs
+/// - `node`: Target editable [`UiNode`].
+/// - `text`: UTF-8 string to enter.
+/// - `clear_first`: When `true`, selects all and deletes prior content before typing.
+/// - `mode`: [`TextEntryMode`] controlling semantic vs. clipboard vs. keystroke entry.
+/// - `force_hardware`: When `true`, bypasses `AXValue` mutation.
+///
+/// # Returns
+/// - `Ok(false)` if completed semantically via `AXValue`.
+/// - `Ok(true)` if completed via hardware focus/keystrokes or clipboard paste.
+/// - `Err(OptikosError)` on policy rejection, unsupported semantic mode, or I/O error.
 fn dispatch_set_text(
     node: &UiNode,
     text: &str,
@@ -660,6 +813,12 @@ fn dispatch_set_text(
     Ok(true)
 }
 
+/// Reads the current UTF-8 text from the macOS general pasteboard via
+/// `/usr/bin/pbpaste`.
+///
+/// # Returns
+/// - `Some(String)` if `pbpaste` exits successfully with valid UTF-8 output; `None`
+///   otherwise.
 fn read_pasteboard() -> Option<String> {
     let out = Command::new("/usr/bin/pbpaste").output().ok()?;
     if out.status.success() {
@@ -669,6 +828,16 @@ fn read_pasteboard() -> Option<String> {
     }
 }
 
+/// Replaces the macOS general pasteboard contents with `text` by piping it to
+/// `/usr/bin/pbcopy`.
+///
+/// # Inputs
+/// - `text`: UTF-8 text to write to the pasteboard.
+///
+/// # Returns
+/// - `Ok(())` when `pbcopy` exits with success.
+/// - `Err(OptikosError::Driver)` if spawning, writing stdin, waiting, or exit status
+///   fails.
 fn write_pasteboard(text: &str) -> OptikosResult<()> {
     let mut child = Command::new("/usr/bin/pbcopy")
         .stdin(Stdio::piped())
@@ -692,6 +861,17 @@ fn write_pasteboard(text: &str) -> OptikosResult<()> {
     Ok(())
 }
 
+/// Pastes `text` through the macOS pasteboard using a save, write, `Cmd+V`, sleep
+/// (`60 ms`), and restore sequence.
+///
+/// Uses virtual key `0x09` (`V`) with `kCGEventFlagMaskCommand` (`0x0010_0000`).
+///
+/// # Inputs
+/// - `text`: Text payload to write and paste.
+///
+/// # Returns
+/// - `Ok(())` if writing and posting `Cmd+V` succeed.
+/// - `Err(OptikosError)` if writing the pasteboard or posting the key events fails.
 fn clipboard_paste_text(text: &str) -> OptikosResult<()> {
     let saved = read_pasteboard();
     write_pasteboard(text)?;
@@ -709,6 +889,17 @@ fn clipboard_paste_text(text: &str) -> OptikosResult<()> {
     paste_res
 }
 
+/// Moves keyboard focus to `node` by setting `AXFocused = true`, falling back to a
+/// left mouse click at the node's center if semantic focus fails.
+///
+/// # Inputs
+/// - `node`: Target [`UiNode`] to focus.
+/// - `action_name`: Human-readable action verb included in error diagnostics.
+///
+/// # Returns
+/// - `Ok(())` on success.
+/// - `Err(OptikosError)` if semantic focus fails and the node lacks bounds or clicking
+///   fails.
 fn focus_node(node: &UiNode, action_name: &str) -> OptikosResult<()> {
     if let Some(ax_elem) = find_ax_element_for_node(node) {
         if unsafe { set_ax_bool(ax_elem.as_ptr(), "AXFocused", true) }.is_ok() {
@@ -720,6 +911,22 @@ fn focus_node(node: &UiNode, action_name: &str) -> OptikosResult<()> {
     Ok(())
 }
 
+/// Resolves a retained `AXUIElementRef` for `node` using the global handle cache,
+/// system-wide hit-testing, or the frontmost application as a last resort.
+///
+/// Lookup order:
+/// 1. Global [`MacHandleCache`] keyed by `node.stable_hash`.
+/// 2. `AXUIElementCopyElementAtPosition` at `(bounds.center_x, bounds.center_y)`,
+///    caching the result on success.
+/// 3. `AXUIElementCreateApplication` for the frontmost app PID (or first enumerated
+///    window PID) with a `0.25 s` messaging timeout.
+///
+/// # Inputs
+/// - `node`: Target [`UiNode`] to resolve.
+///
+/// # Returns
+/// - `Some(CfRef)` containing a retained `AXUIElementRef`, or `None` if all lookups
+///   fail.
 fn find_ax_element_for_node(node: &UiNode) -> Option<CfRef> {
     if let Ok(cache) = global_handle_cache().lock() {
         if let Some(cached) = cache.get(node.stable_hash) {
@@ -752,6 +959,20 @@ fn find_ax_element_for_node(node: &UiNode) -> Option<CfRef> {
     Some(app)
 }
 
+/// Invokes `AXUIElementPerformAction` on `elem` for the given Accessibility action
+/// name (for example, `"AXPress"`, `"AXConfirm"`, or `"AXShowMenu"`).
+///
+/// # Inputs
+/// - `elem`: Raw `AXUIElementRef` target.
+/// - `action_name`: macOS Accessibility action identifier.
+///
+/// # Returns
+/// - `Ok(())` when `AXUIElementPerformAction` returns `kAXErrorSuccess`.
+/// - `Err(OptikosError::Driver)` if `CFString` allocation fails or `AXError` is
+///   non-zero.
+///
+/// # Safety
+/// `elem` must be a valid, non-null CoreFoundation `AXUIElementRef`.
 unsafe fn perform_ax_action(elem: AXUIElementRef, action_name: &str) -> OptikosResult<()> {
     let act = cf_string(action_name)
         .ok_or_else(|| OptikosError::Driver("failed to allocate CFString".into()))?;
@@ -765,6 +986,22 @@ unsafe fn perform_ax_action(elem: AXUIElementRef, action_name: &str) -> OptikosR
     }
 }
 
+/// Sets a boolean CoreFoundation attribute (`kCFBooleanTrue` / `kCFBooleanFalse`) on
+/// `elem` via `AXUIElementSetAttributeValue`.
+///
+/// # Inputs
+/// - `elem`: Target `AXUIElementRef`.
+/// - `attr_name`: Accessibility attribute name (for example, `"AXFocused"` or
+///   `"AXExpanded"`).
+/// - `value`: Boolean value to write.
+///
+/// # Returns
+/// - `Ok(())` when `AXUIElementSetAttributeValue` returns `kAXErrorSuccess`.
+/// - `Err(OptikosError::Driver)` if `CFString` allocation fails or `AXError` is
+///   non-zero.
+///
+/// # Safety
+/// `elem` must be a valid, non-null CoreFoundation `AXUIElementRef`.
 unsafe fn set_ax_bool(elem: AXUIElementRef, attr_name: &str, value: bool) -> OptikosResult<()> {
     let attr = cf_string(attr_name)
         .ok_or_else(|| OptikosError::Driver("failed to allocate CFString".into()))?;
@@ -783,6 +1020,20 @@ unsafe fn set_ax_bool(elem: AXUIElementRef, attr_name: &str, value: bool) -> Opt
     }
 }
 
+/// Sets a `CFString` attribute value on `elem` via `AXUIElementSetAttributeValue`.
+///
+/// # Inputs
+/// - `elem`: Target `AXUIElementRef`.
+/// - `attr_name`: Accessibility attribute name (for example, `"AXValue"`).
+/// - `value`: UTF-8 string value to encode as a `CFString`.
+///
+/// # Returns
+/// - `Ok(())` when `AXUIElementSetAttributeValue` returns `kAXErrorSuccess`.
+/// - `Err(OptikosError::Driver)` if `CFString` allocation fails or `AXError` is
+///   non-zero.
+///
+/// # Safety
+/// `elem` must be a valid, non-null CoreFoundation `AXUIElementRef`.
 unsafe fn set_ax_string(elem: AXUIElementRef, attr_name: &str, value: &str) -> OptikosResult<()> {
     let attr = cf_string(attr_name)
         .ok_or_else(|| OptikosError::Driver("failed to allocate CFString".into()))?;
@@ -798,6 +1049,21 @@ unsafe fn set_ax_string(elem: AXUIElementRef, attr_name: &str, value: &str) -> O
     }
 }
 
+/// Wraps `value` in a `CFNumber` (`kCFNumberFloat64Type`) and writes it to `attr_name`
+/// on `elem` via `AXUIElementSetAttributeValue`.
+///
+/// # Inputs
+/// - `elem`: Target `AXUIElementRef`.
+/// - `attr_name`: Accessibility attribute name (for example, `"AXValue"`).
+/// - `value`: `f64` numeric value to write.
+///
+/// # Returns
+/// - `Ok(())` when `AXUIElementSetAttributeValue` returns `kAXErrorSuccess`.
+/// - `Err(OptikosError::Driver)` if `CFString`/`CFNumber` allocation fails or `AXError`
+///   is non-zero.
+///
+/// # Safety
+/// `elem` must be a valid, non-null CoreFoundation `AXUIElementRef`.
 unsafe fn set_ax_f64(elem: AXUIElementRef, attr_name: &str, value: f64) -> OptikosResult<()> {
     let attr = cf_string(attr_name)
         .ok_or_else(|| OptikosError::Driver("failed to allocate CFString".into()))?;
@@ -819,6 +1085,14 @@ unsafe fn set_ax_f64(elem: AXUIElementRef, attr_name: &str, value: f64) -> Optik
     }
 }
 
+/// Posts a Quartz `kCGEventMouseMoved` event moving the hardware cursor to `pt`.
+///
+/// # Inputs
+/// - `pt`: Destination screen coordinate [`Point`].
+///
+/// # Returns
+/// - `Ok(())` after posting the event to `kCGHIDEventTap`.
+/// - `Err(OptikosError::Driver)` if `CGEventCreateMouseEvent` returns null.
 fn post_mouse_move(pt: Point) -> OptikosResult<()> {
     let cg_pt = CGPoint {
         x: f64::from(pt.x),
@@ -834,6 +1108,20 @@ fn post_mouse_move(pt: Point) -> OptikosResult<()> {
     Ok(())
 }
 
+/// Moves the cursor to `pt` and posts `clicks.max(1)` Quartz mouse-down/up event pairs
+/// with a `12 ms` pause between clicks.
+///
+/// Maps `MouseButton::Right` to the right button event pair and all other buttons to
+/// the left button event pair.
+///
+/// # Inputs
+/// - `pt`: Target screen coordinate [`Point`].
+/// - `button`: [`MouseButton`] to synthesize.
+/// - `clicks`: Number of consecutive clicks (floored at `1`).
+///
+/// # Returns
+/// - `Ok(())` on success.
+/// - `Err(OptikosError::Driver)` if any `CGEventCreateMouseEvent` call fails.
 fn post_mouse_click(pt: Point, button: MouseButton, clicks: u32) -> OptikosResult<()> {
     let cg_pt = CGPoint {
         x: f64::from(pt.x),
@@ -871,6 +1159,18 @@ fn post_mouse_click(pt: Point, button: MouseButton, clicks: u32) -> OptikosResul
     Ok(())
 }
 
+/// Synthesizes a Quartz left-button drag from `from` to `to`.
+///
+/// Moves the cursor to `from`, posts `kCGEventLeftMouseDown`, sleeps `20 ms`, and posts
+/// `kCGEventLeftMouseUp` at `to`.
+///
+/// # Inputs
+/// - `from`: Starting screen coordinate [`Point`].
+/// - `to`: Ending screen coordinate [`Point`].
+///
+/// # Returns
+/// - `Ok(())` on success.
+/// - `Err(OptikosError::Driver)` if moving or creating either mouse event fails.
 fn post_drag_and_drop(from: Point, to: Point) -> OptikosResult<()> {
     let p1 = CGPoint {
         x: f64::from(from.x),
@@ -900,6 +1200,17 @@ fn post_drag_and_drop(from: Point, to: Point) -> OptikosResult<()> {
     Ok(())
 }
 
+/// Moves the cursor to `pt` and posts a 2-axis pixel-unit Quartz scroll wheel event
+/// (`kCGScrollEventUnitPixel`).
+///
+/// # Inputs
+/// - `pt`: Target screen coordinate [`Point`].
+/// - `wheel_y`: Vertical scroll delta in pixels.
+/// - `wheel_x`: Horizontal scroll delta in pixels.
+///
+/// # Returns
+/// - `Ok(())` on success.
+/// - `Err(OptikosError::Driver)` if moving or creating the scroll event fails.
 fn post_scroll_wheel(pt: Point, wheel_y: i32, wheel_x: i32) -> OptikosResult<()> {
     post_mouse_move(pt)?;
     let ev = CfRef::new(unsafe {
@@ -912,6 +1223,15 @@ fn post_scroll_wheel(pt: Point, wheel_y: i32, wheel_x: i32) -> OptikosResult<()>
     Ok(())
 }
 
+/// Encodes `text` as UTF-16 and posts Quartz keyboard down/up event pairs in chunks of
+/// up to `20` `UniChar` code units via `CGEventKeyboardSetUnicodeString`.
+///
+/// # Inputs
+/// - `text`: UTF-8 text to inject as Unicode keystrokes.
+///
+/// # Returns
+/// - `Ok(())` on success.
+/// - `Err(OptikosError::Driver)` if `CGEventCreateKeyboardEvent` returns null.
 fn post_unicode_string(text: &str) -> OptikosResult<()> {
     let utf16: Vec<UniChar> = text.encode_utf16().collect();
     for chunk in utf16.chunks(20) {
@@ -929,6 +1249,17 @@ fn post_unicode_string(text: &str) -> OptikosResult<()> {
     Ok(())
 }
 
+/// Creates and posts a single Quartz keyboard event (`down` or `up`) for virtual key
+/// code `vk`, optionally applying modifier `flags`.
+///
+/// # Inputs
+/// - `vk`: macOS virtual key code (`CGKeyCode`).
+/// - `down`: `true` for key-down; `false` for key-up.
+/// - `flags`: Raw `CGEventFlags` bitmask (skipped when `0`).
+///
+/// # Returns
+/// - `Ok(())` on success.
+/// - `Err(OptikosError::Driver)` if `CGEventCreateKeyboardEvent` returns null.
 fn post_cg_key(vk: CGKeyCode, down: bool, flags: u64) -> OptikosResult<()> {
     let ev = CfRef::new(unsafe { CGEventCreateKeyboardEvent(ptr::null(), vk, down) })
         .ok_or_else(|| OptikosError::Driver("CGEventCreateKeyboardEvent failed".into()))?;
@@ -941,6 +1272,17 @@ fn post_cg_key(vk: CGKeyCode, down: bool, flags: u64) -> OptikosResult<()> {
     Ok(())
 }
 
+/// Maps a platform-neutral [`KeyCode`] to its macOS ANSI virtual key code
+/// (`CGKeyCode`).
+///
+/// Covers navigation keys, `F1..=F12`, and US-layout ASCII characters (`Char`), falling
+/// back to `0x00` for unmapped variants.
+///
+/// # Inputs
+/// - `key`: [`KeyCode`] to convert.
+///
+/// # Returns
+/// - Corresponding macOS virtual key code (`CGKeyCode`).
 fn key_to_cg_vk(key: &KeyCode) -> CGKeyCode {
     match key {
         KeyCode::Enter => 0x24,
@@ -1023,6 +1365,20 @@ fn key_to_cg_vk(key: &KeyCode) -> CGKeyCode {
     }
 }
 
+/// Synthesizes a key press and release with optional `modifiers`.
+///
+/// Builds the `CGEventFlags` bitmask (`SHIFT = 0x0002_0000`, `CTRL = 0x0004_0000`,
+/// `ALT = 0x0008_0000`, `META = 0x0010_0000`). For unmodified `KeyCode::Char` keys,
+/// delegates to [`post_unicode_string`] for layout-independent Unicode injection;
+/// otherwise maps the key via [`key_to_cg_vk`] and posts down/up events.
+///
+/// # Inputs
+/// - `key`: Primary [`KeyCode`] to press and release.
+/// - `modifiers`: [`ModifierMask`] held during the keystroke.
+///
+/// # Returns
+/// - `Ok(())` on success.
+/// - `Err(OptikosError::Driver)` if event creation fails.
 fn post_key_chord(key: &KeyCode, modifiers: ModifierMask) -> OptikosResult<()> {
     let mut flags: u64 = 0;
     if modifiers.contains(ModifierMask::SHIFT) {

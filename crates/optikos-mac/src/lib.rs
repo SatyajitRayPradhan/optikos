@@ -1,3 +1,11 @@
+//! `optikos-mac` — macOS Accessibility (`AXUIElement` + `CGEvent`) backend
+//! implementing [`optikos_core::driver::PlatformDriver`].
+//!
+//! Organizes native FFI bindings (`ax_sys`), role and attribute mapping (`ax_map`),
+//! accessibility tree capture and display enumeration (`tree`), semantic and hardware
+//! actuation (`actions`), and event streaming (`events`). Compiles cleanly as a guarded
+//! stub on non-macOS hosts.
+
 pub mod actions;
 pub mod ax_map;
 pub mod ax_sys;
@@ -25,24 +33,38 @@ use optikos_core::security::{
 };
 use optikos_core::snapshot::{CaptureScope, SnapshotOptions, UiSnapshot};
 
+/// Internal mutable state held behind a [`Mutex`] inside [`MacDriver`].
 struct DriverState {
+    /// Most recently captured [`UiSnapshot`], used for `@ref` and `#stable_hash` lookups.
     last_snapshot: Option<UiSnapshot>,
+    /// Live `AXUIElement` handle registry backing direct semantic actions on macOS.
     #[cfg(target_os = "macos")]
     handle_registry: crate::tree::HandleRegistry,
+    /// Stateful runtime rate-limiter, loop breaker, and emergency kill-switch guard.
     guard: ExecutionGuard,
+    /// Active process-level access-control and redaction policy.
     access_policy: AccessControlPolicy,
+    /// Configuration snapshot backing `guard`.
     guard_policy: ExecutionGuardPolicy,
+    /// Optional host callback invoked prior to destructive actions.
     confirmation_hook: Option<Arc<dyn ConfirmationHook>>,
 }
 
-/// macOS Accessibility (`AXUIElement` + `CGEvent`) platform driver (SPEC §10.3).
+/// macOS Accessibility (`AXUIElement` + `CGEvent`) platform driver implementing
+/// [`PlatformDriver`].
 pub struct MacDriver {
+    /// Monotonic atomic counter assigned to each captured snapshot.
     next_snapshot_id: AtomicU64,
+    /// Synchronized driver state shared across perception and actuation calls.
     state: Mutex<DriverState>,
 }
 
 impl MacDriver {
-    /// Initializes a new `MacDriver` instance.
+    /// Initializes a new [`MacDriver`] instance with default access-control and
+    /// execution-guard policies.
+    ///
+    /// # Returns
+    /// - `Ok(MacDriver)` ready for permission checks, snapshot capture, and actuation.
     pub fn new() -> OptikosResult<Self> {
         let guard_policy = ExecutionGuardPolicy::default();
         Ok(Self {
@@ -59,7 +81,16 @@ impl MacDriver {
         })
     }
 
-    /// Updates the active `AccessControlPolicy` (allowlist/denylist/read-only rules).
+    /// Updates the active [`AccessControlPolicy`] (allowlist, denylist, and read-only
+    /// rules).
+    ///
+    /// # Inputs
+    /// - `&self`: The [`MacDriver`] instance.
+    /// - `policy`: New [`AccessControlPolicy`] to install.
+    ///
+    /// # Returns
+    /// - `Ok(())` on success.
+    /// - `Err(OptikosError::Driver)` if the internal state mutex is poisoned.
     pub fn set_access_policy(&self, policy: AccessControlPolicy) -> OptikosResult<()> {
         let mut guard = self
             .state
@@ -69,7 +100,16 @@ impl MacDriver {
         Ok(())
     }
 
-    /// Updates the runtime `ExecutionGuardPolicy` (rate-limit, loop-breaker, audit log).
+    /// Updates the runtime [`ExecutionGuardPolicy`] (rate limiting, loop breaking, and audit
+    /// logging) and rebuilds the internal [`ExecutionGuard`].
+    ///
+    /// # Inputs
+    /// - `&self`: The [`MacDriver`] instance.
+    /// - `policy`: New [`ExecutionGuardPolicy`] to apply.
+    ///
+    /// # Returns
+    /// - `Ok(())` on success.
+    /// - `Err(OptikosError::Driver)` if the internal state mutex is poisoned.
     pub fn set_guard_policy(&self, policy: ExecutionGuardPolicy) -> OptikosResult<()> {
         let mut guard = self
             .state
@@ -80,7 +120,16 @@ impl MacDriver {
         Ok(())
     }
 
-    /// Registers a `ConfirmationHook` callback for gating destructive actions.
+    /// Registers or clears the optional [`ConfirmationHook`] callback used to gate
+    /// destructive actions.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`MacDriver`] instance.
+    /// - `hook`: `Some(Arc<dyn ConfirmationHook>)` to install, or `None` to clear.
+    ///
+    /// # Returns
+    /// - `Ok(())` on success.
+    /// - `Err(OptikosError::Driver)` if the internal state mutex is poisoned.
     pub fn set_confirmation_hook(
         &self,
         hook: Option<Arc<dyn ConfirmationHook>>,
@@ -94,12 +143,38 @@ impl MacDriver {
     }
 
     /// Triggers the emergency kill-switch to abort any in-flight or subsequent action.
+    ///
+    /// Silently ignores a poisoned mutex so abort requests never panic.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`MacDriver`] instance.
     pub fn trigger_abort(&self) {
         if let Ok(guard) = self.state.lock() {
             guard.guard.trigger_abort();
         }
     }
 
+    /// Resolves a [`NodeTarget`] into a `(UiNode, process_name)` pair using the cached
+    /// snapshot or a fresh `ActiveWindow` capture when needed.
+    ///
+    /// - **`RefId`**: Looks up the node strictly in `last_snapshot`, returning
+    ///   [`OptikosError::ElementNotFound`] if no snapshot exists or
+    ///   [`OptikosError::StaleRef`] if the `@ref` is absent.
+    /// - **`StableHash`**: Checks `last_snapshot` first and falls back to a fresh
+    ///   `ActiveWindow` capture if not found.
+    /// - **`Query`**: Captures a fresh `ActiveWindow` snapshot, evaluates the selector, and
+    ///   requires an unambiguous single match (returning [`OptikosError::AmbiguousTarget`]
+    ///   when multiple nodes match).
+    ///
+    /// # Inputs
+    /// - `&self`: The [`MacDriver`] instance.
+    /// - `target`: [`NodeTarget`] to resolve.
+    ///
+    /// # Returns
+    /// - `Ok((UiNode, String))` containing the matched node clone and its owning process
+    ///   name.
+    /// - `Err(OptikosError)` on missing/stale/ambiguous target, poisoned mutex, unsupported
+    ///   variant, or capture failure.
     fn resolve_node_from_cache(&self, target: &NodeTarget) -> OptikosResult<(UiNode, String)> {
         match target {
             NodeTarget::RefId(ref_id) => {
@@ -174,10 +249,31 @@ impl MacDriver {
 }
 
 impl PlatformDriver for MacDriver {
+    /// Returns the static platform identifier `"macos"`.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`MacDriver`] instance.
+    ///
+    /// # Returns
+    /// - `"macos"`.
     fn platform_name(&self) -> &'static str {
         "macos"
     }
 
+    /// Checks macOS Accessibility trust status (`AXIsProcessTrusted`) and enumerates active
+    /// displays.
+    ///
+    /// On macOS, sets both `accessibility_granted` and `input_injection_available` to the
+    /// `AXIsProcessTrusted()` result and appends guidance pointing to
+    /// `System Settings -> Privacy & Security -> Accessibility` when untrusted. On non-macOS
+    /// hosts, returns `false` for both flags with a diagnostic message.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`MacDriver`] instance.
+    ///
+    /// # Returns
+    /// - `Ok(PermissionReport)` describing current permission flags, diagnostics, and
+    ///   display topology.
     #[cfg(target_os = "macos")]
     fn check_permissions(&self) -> OptikosResult<PermissionReport> {
         let trusted = unsafe { crate::ax_sys::AXIsProcessTrusted() };
@@ -198,6 +294,20 @@ impl PlatformDriver for MacDriver {
         })
     }
 
+    /// Checks macOS Accessibility trust status (`AXIsProcessTrusted`) and enumerates active
+    /// displays.
+    ///
+    /// On macOS, sets both `accessibility_granted` and `input_injection_available` to the
+    /// `AXIsProcessTrusted()` result and appends guidance pointing to
+    /// `System Settings -> Privacy & Security -> Accessibility` when untrusted. On non-macOS
+    /// hosts, returns `false` for both flags with a diagnostic message.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`MacDriver`] instance.
+    ///
+    /// # Returns
+    /// - `Ok(PermissionReport)` describing current permission flags, diagnostics, and
+    ///   display topology.
     #[cfg(not(target_os = "macos"))]
     fn check_permissions(&self) -> OptikosResult<PermissionReport> {
         Ok(PermissionReport {
@@ -209,6 +319,24 @@ impl PlatformDriver for MacDriver {
         })
     }
 
+    /// Captures a macOS accessibility [`UiSnapshot`] for `scope` and stores it as
+    /// `last_snapshot`.
+    ///
+    /// On macOS, verifies `AXIsProcessTrusted()` first, allocates the next monotonic
+    /// `snapshot_id`, and delegates to `tree::capture_mac_snapshot_with_registry` while
+    /// updating `handle_registry`. On non-macOS hosts, returns
+    /// [`OptikosError::UnsupportedOnPlatform`].
+    ///
+    /// # Inputs
+    /// - `&self`: The [`MacDriver`] instance.
+    /// - `scope`: [`CaptureScope`] restricting which windows or subtree to capture.
+    /// - `options`: [`SnapshotOptions`] governing traversal budgets and filtering.
+    ///
+    /// # Returns
+    /// - `Ok(UiSnapshot)` containing the captured snapshot.
+    /// - `Err(OptikosError::AccessibilityPermissionDenied)` on macOS when untrusted.
+    /// - `Err(OptikosError::UnsupportedOnPlatform)` on non-macOS hosts.
+    /// - `Err(OptikosError::Driver)` if the internal state mutex is poisoned.
     #[cfg(target_os = "macos")]
     fn capture_snapshot(
         &self,
@@ -235,6 +363,24 @@ impl PlatformDriver for MacDriver {
         Ok(snap)
     }
 
+    /// Captures a macOS accessibility [`UiSnapshot`] for `scope` and stores it as
+    /// `last_snapshot`.
+    ///
+    /// On macOS, verifies `AXIsProcessTrusted()` first, allocates the next monotonic
+    /// `snapshot_id`, and delegates to `tree::capture_mac_snapshot_with_registry` while
+    /// updating `handle_registry`. On non-macOS hosts, returns
+    /// [`OptikosError::UnsupportedOnPlatform`].
+    ///
+    /// # Inputs
+    /// - `&self`: The [`MacDriver`] instance.
+    /// - `scope`: [`CaptureScope`] restricting which windows or subtree to capture.
+    /// - `options`: [`SnapshotOptions`] governing traversal budgets and filtering.
+    ///
+    /// # Returns
+    /// - `Ok(UiSnapshot)` containing the captured snapshot.
+    /// - `Err(OptikosError::AccessibilityPermissionDenied)` on macOS when untrusted.
+    /// - `Err(OptikosError::UnsupportedOnPlatform)` on non-macOS hosts.
+    /// - `Err(OptikosError::Driver)` if the internal state mutex is poisoned.
     #[cfg(not(target_os = "macos"))]
     fn capture_snapshot(
         &self,
@@ -248,6 +394,18 @@ impl PlatformDriver for MacDriver {
         })
     }
 
+    /// Captures a fresh macOS snapshot for `scope` and returns cloned [`UiNode`] entries
+    /// matching the declarative [`SelectorQuery`].
+    ///
+    /// # Inputs
+    /// - `&self`: The [`MacDriver`] instance.
+    /// - `scope`: [`CaptureScope`] to capture before evaluating `query`.
+    /// - `query`: Compiled [`SelectorQuery`] to evaluate against the snapshot.
+    /// - `options`: [`SnapshotOptions`] governing traversal budgets and filtering.
+    ///
+    /// # Returns
+    /// - `Ok(Vec<UiNode>)` containing matched node clones (possibly empty).
+    /// - `Err(OptikosError)` propagated from [`MacDriver::capture_snapshot`].
     fn query_nodes(
         &self,
         scope: &CaptureScope,
@@ -258,6 +416,32 @@ impl PlatformDriver for MacDriver {
         Ok(query.evaluate(&snap).into_iter().cloned().collect())
     }
 
+    /// Validates Accessibility trust, resolves any action target against access-control and
+    /// execution-guard policies, dispatches the action on macOS, and appends an optional
+    /// audit log record.
+    ///
+    /// On macOS:
+    /// 1. Verifies `AXIsProcessTrusted()`, returning
+    ///    [`OptikosError::AccessibilityPermissionDenied`] if untrusted.
+    /// 2. Delegates to `actions::execute_mac_action` with a target-resolver closure that
+    ///    calls [`MacDriver::resolve_node_from_cache`], enforces
+    ///    [`AccessControlPolicy::check_actuation`] and `ExecutionGuard::check_and_record`,
+    ///    and invokes the optional [`ConfirmationHook`] for destructive labels when enabled.
+    /// 3. Appends an audit record via `append_audit_record` if `audit_log_path` is set and
+    ///    a target was resolved.
+    ///
+    /// On non-macOS hosts, returns [`OptikosError::UnsupportedOnPlatform`].
+    ///
+    /// # Inputs
+    /// - `&self`: The [`MacDriver`] instance.
+    /// - `action`: The [`Action`] to execute.
+    /// - `options`: [`ActionOptions`] controlling `force_hardware` and related behavior.
+    ///
+    /// # Returns
+    /// - `Ok(ActionOutcome)` reporting execution status, resolved target metadata, and
+    ///   elapsed time.
+    /// - `Err(OptikosError)` if trust checks, policies, confirmation, target resolution, or
+    ///   dispatch fail.
     #[cfg(target_os = "macos")]
     fn execute_action(
         &self,
@@ -343,6 +527,32 @@ impl PlatformDriver for MacDriver {
         Ok(outcome)
     }
 
+    /// Validates Accessibility trust, resolves any action target against access-control and
+    /// execution-guard policies, dispatches the action on macOS, and appends an optional
+    /// audit log record.
+    ///
+    /// On macOS:
+    /// 1. Verifies `AXIsProcessTrusted()`, returning
+    ///    [`OptikosError::AccessibilityPermissionDenied`] if untrusted.
+    /// 2. Delegates to `actions::execute_mac_action` with a target-resolver closure that
+    ///    calls [`MacDriver::resolve_node_from_cache`], enforces
+    ///    [`AccessControlPolicy::check_actuation`] and `ExecutionGuard::check_and_record`,
+    ///    and invokes the optional [`ConfirmationHook`] for destructive labels when enabled.
+    /// 3. Appends an audit record via `append_audit_record` if `audit_log_path` is set and
+    ///    a target was resolved.
+    ///
+    /// On non-macOS hosts, returns [`OptikosError::UnsupportedOnPlatform`].
+    ///
+    /// # Inputs
+    /// - `&self`: The [`MacDriver`] instance.
+    /// - `action`: The [`Action`] to execute.
+    /// - `options`: [`ActionOptions`] controlling `force_hardware` and related behavior.
+    ///
+    /// # Returns
+    /// - `Ok(ActionOutcome)` reporting execution status, resolved target metadata, and
+    ///   elapsed time.
+    /// - `Err(OptikosError)` if trust checks, policies, confirmation, target resolution, or
+    ///   dispatch fail.
     #[cfg(not(target_os = "macos"))]
     fn execute_action(
         &self,
@@ -356,11 +566,37 @@ impl PlatformDriver for MacDriver {
         })
     }
 
+    /// Queries the macOS accessibility hierarchy for the deepest visible [`UiNode`] located
+    /// at physical screen coordinate `point`.
+    ///
+    /// Delegates to `tree::mac_hit_test` on macOS and returns
+    /// [`OptikosError::UnsupportedOnPlatform`] on non-macOS hosts.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`MacDriver`] instance.
+    /// - `point`: Physical screen coordinate [`Point`] to test.
+    ///
+    /// # Returns
+    /// - `Ok(Some(UiNode))` when an accessible element occupies `point`, or `Ok(None)`.
+    /// - `Err(OptikosError)` on macOS hit-test failure or non-macOS hosts.
     #[cfg(target_os = "macos")]
     fn hit_test(&self, point: Point) -> OptikosResult<Option<UiNode>> {
         crate::tree::mac_hit_test(point)
     }
 
+    /// Queries the macOS accessibility hierarchy for the deepest visible [`UiNode`] located
+    /// at physical screen coordinate `point`.
+    ///
+    /// Delegates to `tree::mac_hit_test` on macOS and returns
+    /// [`OptikosError::UnsupportedOnPlatform`] on non-macOS hosts.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`MacDriver`] instance.
+    /// - `point`: Physical screen coordinate [`Point`] to test.
+    ///
+    /// # Returns
+    /// - `Ok(Some(UiNode))` when an accessible element occupies `point`, or `Ok(None)`.
+    /// - `Err(OptikosError)` on macOS hit-test failure or non-macOS hosts.
     #[cfg(not(target_os = "macos"))]
     fn hit_test(&self, _point: Point) -> OptikosResult<Option<UiNode>> {
         Err(OptikosError::UnsupportedOnPlatform {
@@ -370,11 +606,35 @@ impl PlatformDriver for MacDriver {
         })
     }
 
+    /// Opens a macOS accessibility event stream filtered by `filter`.
+    ///
+    /// Delegates to `events::subscribe_mac_events` on macOS and returns
+    /// [`OptikosError::UnsupportedOnPlatform`] on non-macOS hosts.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`MacDriver`] instance.
+    /// - `filter`: [`EventFilter`] selecting which event categories to forward.
+    ///
+    /// # Returns
+    /// - `Ok(EventStream)` receiving matching accessibility events.
+    /// - `Err(OptikosError)` on event subscription failure or non-macOS hosts.
     #[cfg(target_os = "macos")]
     fn subscribe_events(&self, filter: EventFilter) -> OptikosResult<EventStream> {
         crate::events::subscribe_mac_events(filter)
     }
 
+    /// Opens a macOS accessibility event stream filtered by `filter`.
+    ///
+    /// Delegates to `events::subscribe_mac_events` on macOS and returns
+    /// [`OptikosError::UnsupportedOnPlatform`] on non-macOS hosts.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`MacDriver`] instance.
+    /// - `filter`: [`EventFilter`] selecting which event categories to forward.
+    ///
+    /// # Returns
+    /// - `Ok(EventStream)` receiving matching accessibility events.
+    /// - `Err(OptikosError)` on event subscription failure or non-macOS hosts.
     #[cfg(not(target_os = "macos"))]
     fn subscribe_events(&self, _filter: EventFilter) -> OptikosResult<EventStream> {
         Err(OptikosError::UnsupportedOnPlatform {
@@ -384,6 +644,13 @@ impl PlatformDriver for MacDriver {
         })
     }
 
+    /// Clears the cached `last_snapshot` and, on macOS, flushes both the internal
+    /// `HandleRegistry` and the module-level `actions::clear_mac_handle_cache()` cache.
+    ///
+    /// Silently ignores a poisoned state mutex.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`MacDriver`] instance.
     fn clear_cache(&self) {
         if let Ok(mut guard) = self.state.lock() {
             guard.last_snapshot = None;
@@ -394,6 +661,17 @@ impl PlatformDriver for MacDriver {
         crate::actions::clear_mac_handle_cache();
     }
 
+    /// Resolves a [`NodeTarget`] via [`MacDriver::resolve_node_from_cache`], converting
+    /// `ElementNotFound` and `StaleRef` errors into `Ok(None)`.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`MacDriver`] instance.
+    /// - `target`: [`NodeTarget`] (`@ref`, `#stable_hash`, or [`SelectorQuery`]) to resolve.
+    ///
+    /// # Returns
+    /// - `Ok(Some(UiNode))` when found.
+    /// - `Ok(None)` when the target is missing or stale.
+    /// - `Err(OptikosError)` for any other resolution error.
     fn resolve_target(&self, target: &NodeTarget) -> OptikosResult<Option<UiNode>> {
         match self.resolve_node_from_cache(target) {
             Ok((node, _)) => Ok(Some(node)),
@@ -403,6 +681,15 @@ impl PlatformDriver for MacDriver {
     }
 }
 
+/// Finds the owning window's `process_name` for `node` inside `snap` by matching bounds
+/// containment, falling back to the first window in `snap.windows` or an empty string.
+///
+/// # Inputs
+/// - `snap`: [`UiSnapshot`] containing window metadata.
+/// - `node`: Target [`UiNode`] whose owning process name is requested.
+///
+/// # Returns
+/// - Owning `process_name` `String`, or `""` if `snap.windows` is empty.
 fn window_process_for_node(snap: &UiSnapshot, node: &UiNode) -> String {
     snap.windows
         .iter()
@@ -416,6 +703,14 @@ fn window_process_for_node(snap: &UiSnapshot, node: &UiNode) -> String {
         .unwrap_or_default()
 }
 
+/// Recursively searches `nodes` in pre-order for a [`UiNode`] matching `ref_id`.
+///
+/// # Inputs
+/// - `nodes`: Slice of [`UiNode`] trees to search.
+/// - `ref_id`: Ephemeral `@ref` identifier to locate.
+///
+/// # Returns
+/// - `Some(UiNode)` clone of the first matching node, or `None`.
 fn find_node_by_ref(nodes: &[UiNode], ref_id: u32) -> Option<UiNode> {
     for node in nodes {
         if node.ref_id == ref_id {
@@ -428,6 +723,14 @@ fn find_node_by_ref(nodes: &[UiNode], ref_id: u32) -> Option<UiNode> {
     None
 }
 
+/// Recursively searches `nodes` in pre-order for a [`UiNode`] matching `stable_hash`.
+///
+/// # Inputs
+/// - `nodes`: Slice of [`UiNode`] trees to search.
+/// - `hash`: Deterministic 64-bit `stable_hash` fingerprint to locate.
+///
+/// # Returns
+/// - `Some(UiNode)` clone of the first matching node, or `None`.
 fn find_node_by_hash(nodes: &[UiNode], hash: u64) -> Option<UiNode> {
     for node in nodes {
         if node.stable_hash == hash {
@@ -440,6 +743,8 @@ fn find_node_by_hash(nodes: &[UiNode], hash: u64) -> Option<UiNode> {
     None
 }
 
+/// Unit tests verifying [`MacDriver`] metadata and deterministic `ax_map` role,
+/// capability, and sensitive-field mappings.
 #[cfg(test)]
 mod tests {
     use super::MacDriver;
@@ -448,6 +753,9 @@ mod tests {
     use optikos_core::driver::PlatformDriver;
     use optikos_core::role::Role;
 
+    /// Verifies [`MacDriver::new`] reports `"macos"` as its platform name and confirms
+    /// `map_ax_role`, `infer_ax_capabilities`, and `is_sensitive_ax_field` handle buttons,
+    /// secure text fields, and tab buttons deterministically.
     #[test]
     fn mac_driver_metadata_and_role_mapping_are_deterministic() {
         let driver = MacDriver::new().unwrap();

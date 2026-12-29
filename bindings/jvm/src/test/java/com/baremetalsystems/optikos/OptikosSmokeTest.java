@@ -3,7 +3,14 @@ package com.baremetalsystems.optikos;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
+/**
+ * Smoke tests verifying basic native FFI connectivity for the Java bindings.
+ */
 class OptikosSmokeTest {
+    /**
+     * Verifies library version, ABI version compatibility, perception capability flag,
+     * and platform permission query response.
+     */
     @Test
     void versionAndPermissionsWork() {
         try (Optikos optikos = new Optikos()) {

@@ -1,3 +1,9 @@
+//! Serialization codecs for encoding [`UiSnapshot`] and [`SnapshotDelta`] payloads.
+//!
+//! Supports text-based output formats ([`OutputFormat::CompactDsl`], [`OutputFormat::Json`],
+//! and [`OutputFormat::JsonPretty`]) with optional approximate token-budget truncation, as
+//! well as framed binary `OPTK` encoding constants used by the wire codec.
+
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -8,14 +14,17 @@ use crate::error::{OptikosError, OptikosResult};
 use crate::node::{ContentProvenance, NodeValue, ToggleState, UiNode, REDACTED_VALUE};
 use crate::snapshot::UiSnapshot;
 
-/// Binary wire frame magic bytes (`"OPTK"`) (SPEC §9.1.A).
+/// Binary wire frame magic bytes (`"OPTK"`) identifying an Optikos binary packet.
 pub const BINARY_FRAME_MAGIC: &[u8; 4] = b"OPTK";
-/// Current binary wire frame schema version (SPEC §9.1.A).
+
+/// Current binary wire frame schema version.
 pub const BINARY_FRAME_SCHEMA_VERSION: u16 = 1;
-/// Fixed header size: 4 (magic) + 2 (schema_version) + 4 (byte_len) + 4 (crc32) = 14 bytes.
+
+/// Fixed binary frame header length in bytes: 4 (magic) + 2 (`schema_version`) +
+/// 4 (`byte_len`) + 4 (`crc32`) = 14 bytes.
 pub const BINARY_FRAME_HEADER_LEN: usize = 14;
 
-/// Wire serialization format selector (SPEC §9.1).
+/// Wire serialization format selector for [`encode_snapshot`] and [`encode_delta`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum OutputFormat {
     /// Token-optimized indented line-oriented DSL for LLM/VLM contexts (default).
@@ -27,7 +36,10 @@ pub enum OutputFormat {
     JsonPretty,
 }
 
-/// Optional formatting and token-budget controls for snapshot rendering (SPEC §9.1.A).
+/// Formatting and approximate token-budget controls for snapshot and delta rendering.
+///
+/// Selects the output format, toggles optional bounding-box and hash annotations in DSL
+/// output, and optionally caps the rendered character length via `max_tokens`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FormatOptions {
     /// Target serialization format.
@@ -36,10 +48,19 @@ pub struct FormatOptions {
     pub include_bounds: bool,
     /// Include 16-hex-digit `#stable_hash` suffixes on every node (`default: false`).
     pub include_hashes: bool,
-    /// Optional approximate token ceiling (`~4 chars/token`); truncates cleanly when exceeded.
+    /// Optional approximate token ceiling (`~4 chars/token`); truncates cleanly when
+    /// exceeded.
     pub max_tokens: Option<usize>,
 }
 
+/// Returns default [`FormatOptions`] tuned for compact LLM/VLM prompts.
+///
+/// Selects [`OutputFormat::CompactDsl`], enables physical bounding boxes
+/// (`include_bounds: true`), omits 64-bit hashes (`include_hashes: false`), and imposes
+/// no token budget (`max_tokens: None`).
+///
+/// # Returns
+/// - A [`FormatOptions`] instance populated with default rendering settings.
 impl Default for FormatOptions {
     fn default() -> Self {
         Self {
@@ -51,7 +72,19 @@ impl Default for FormatOptions {
     }
 }
 
-/// Renders a `UiSnapshot` according to `options` (SPEC §9.1).
+/// Encodes a [`UiSnapshot`] into a string according to `options`.
+///
+/// Dispatches to the compact DSL renderer or `serde_json` depending on
+/// [`FormatOptions::format`], then applies approximate token-budget truncation when
+/// [`FormatOptions::max_tokens`] is `Some`.
+///
+/// # Inputs
+/// - `snapshot`: The [`UiSnapshot`] to serialize.
+/// - `options`: Formatting and optional token-budget controls.
+///
+/// # Returns
+/// - `Ok(String)` containing the rendered snapshot payload.
+/// - `Err(OptikosError::Codec)` if JSON serialization fails.
 pub fn encode_snapshot(snapshot: &UiSnapshot, options: FormatOptions) -> OptikosResult<String> {
     let mut rendered = match options.format {
         OutputFormat::CompactDsl => render_snapshot_dsl(snapshot, options),
@@ -68,7 +101,19 @@ pub fn encode_snapshot(snapshot: &UiSnapshot, options: FormatOptions) -> Optikos
     Ok(rendered)
 }
 
-/// Renders an incremental `SnapshotDelta` according to `options` (SPEC §4.4.B, §9.1).
+/// Encodes an incremental [`SnapshotDelta`] into a string according to `options`.
+///
+/// Dispatches to the compact delta DSL renderer or `serde_json` depending on
+/// [`FormatOptions::format`], then applies approximate token-budget truncation when
+/// [`FormatOptions::max_tokens`] is `Some`.
+///
+/// # Inputs
+/// - `delta`: The [`SnapshotDelta`] to serialize.
+/// - `options`: Formatting and optional token-budget controls.
+///
+/// # Returns
+/// - `Ok(String)` containing the rendered delta payload.
+/// - `Err(OptikosError::Codec)` if JSON serialization fails.
 pub fn encode_delta(delta: &SnapshotDelta, options: FormatOptions) -> OptikosResult<String> {
     let mut rendered = match options.format {
         OutputFormat::CompactDsl => render_delta_dsl(delta, options),
@@ -85,7 +130,20 @@ pub fn encode_delta(delta: &SnapshotDelta, options: FormatOptions) -> OptikosRes
     Ok(rendered)
 }
 
-/// Renders a `UiSnapshot` into the token-dense `CompactDsl` representation (SPEC §9.1.A).
+/// Renders a [`UiSnapshot`] into the token-dense, indented `CompactDsl` representation.
+///
+/// Preallocates the output buffer based on `snapshot.stats.total_nodes_emitted` (`~64`
+/// bytes per node, floored at `256` bytes), writes a `# snapshot=...` metadata header,
+/// emits one `# window=...` header line per top-level window context (appending
+/// `[ACCESS_BLOCKED]` when access is denied), and recursively serializes every root node
+/// via [`write_node_dsl`].
+///
+/// # Inputs
+/// - `snapshot`: The [`UiSnapshot`] to render.
+/// - `options`: Formatting options controlling bounds and hash suffixes on node lines.
+///
+/// # Returns
+/// - A `String` containing the full `CompactDsl` snapshot representation.
 #[must_use]
 pub fn render_snapshot_dsl(snapshot: &UiSnapshot, options: FormatOptions) -> String {
     let estimated_bytes = snapshot.stats.total_nodes_emitted.saturating_mul(64).max(256);
@@ -125,7 +183,24 @@ pub fn render_snapshot_dsl(snapshot: &UiSnapshot, options: FormatOptions) -> Str
     out
 }
 
-/// Renders a `SnapshotDelta` into compact line-oriented delta markers (`+`, `-`, `~`, `>`).
+/// Renders an incremental [`SnapshotDelta`] into compact line-oriented delta markers.
+///
+/// Emits a `# delta base=... target=... full_resync=... change_ratio=...` header followed
+/// by one or more operation lines:
+/// - `+ parent=<hash|root> index=<n>`: Precedes a newly added node rendered indented
+///   under its parent.
+/// - `- @<ref_id> #<stable_hash> <role>`: Marks a removed node.
+/// - `~ @<ref_id> #<stable_hash> ...`: Reports modified fields (`name`, `value`,
+///   `capabilities`, `bounds`), emitting `name=null` when a name was cleared.
+/// - `> focus <prev_hash|none> -> @<ref_id> #<new_hash>`: Records a keyboard focus
+///   transition.
+///
+/// # Inputs
+/// - `delta`: The [`SnapshotDelta`] describing changes between two snapshots.
+/// - `options`: Formatting options passed through when rendering newly added subtrees.
+///
+/// # Returns
+/// - A `String` containing the compact delta DSL payload.
 #[must_use]
 pub fn render_delta_dsl(delta: &SnapshotDelta, options: FormatOptions) -> String {
     let mut out = String::with_capacity(256);
@@ -205,6 +280,32 @@ pub fn render_delta_dsl(delta: &SnapshotDelta, options: FormatOptions) -> String
     out
 }
 
+/// Recursively serializes a [`UiNode`] and its descendants into indented `CompactDsl`
+/// lines.
+///
+/// Tracks untrusted provenance across recursion so the outermost node carrying
+/// [`ContentProvenance::UntrustedContent`] is wrapped in explicit
+/// `--- BEGIN UNTRUSTED CONTENT ---` and `--- END UNTRUSTED CONTENT ---` delimiter lines,
+/// while descendants inherit `parent_untrusted = true` without emitting duplicate markers.
+///
+/// Each node line includes:
+/// - Leading indentation (`depth * 2` spaces) via [`write_indent`].
+/// - `@<ref_id> <role>` identifier prefix.
+/// - Optional quoted, escaped `name` (omitted when `None` or empty).
+/// - Optional formatted `value` via [`write_node_value_dsl`], redacting text when
+///   [`Capabilities::PASSWORD`] is set.
+/// - Optional `[capabilities]` bitflag list when non-empty.
+/// - Optional physical bounds when `options.include_bounds` is `true`.
+/// - Optional 16-hex-digit `#<stable_hash>` when `options.include_hashes` is `true`.
+/// - Optional `key="<shortcut>"` attribute when `shortcut` is present and non-empty.
+///
+/// # Inputs
+/// - `out`: Destination buffer receiving formatted DSL lines.
+/// - `node`: The [`UiNode`] to serialize along with its subtree.
+/// - `depth`: Current tree nesting depth used for indentation.
+/// - `options`: Formatting options controlling bounds and hash output.
+/// - `parent_untrusted`: `true` when an ancestor has already opened an untrusted content
+///   delimiter block.
 fn write_node_dsl(
     out: &mut String,
     node: &UiNode,
@@ -270,6 +371,23 @@ fn write_node_dsl(
     }
 }
 
+/// Formats a [`NodeValue`] into its compact `val=...` DSL representation and appends it
+/// to `out`.
+///
+/// Handles all four value cases:
+/// - `None`: Writes `val=null`.
+/// - `Some(NodeValue::Text { text, .. })`: Writes `val="[REDACTED]"` when `is_password`
+///   is `true` or `text` already equals [`REDACTED_VALUE`]; otherwise writes an escaped,
+///   double-quoted string.
+/// - `Some(NodeValue::Range { current, min, max, .. })`: Writes
+///   `val=<current>(<min>..<max>)`.
+/// - `Some(NodeValue::Toggle(state))`: Writes `val=off`, `val=on`, or `val=indeterminate`.
+///
+/// # Inputs
+/// - `out`: Destination string buffer.
+/// - `value`: Optional [`NodeValue`] reference to format.
+/// - `is_password`: When `true`, forces text values to emit [`REDACTED_VALUE`] instead
+///   of plaintext.
 fn write_node_value_dsl(out: &mut String, value: Option<&NodeValue>, is_password: bool) {
     match value {
         None => {
@@ -298,12 +416,34 @@ fn write_node_value_dsl(out: &mut String, value: Option<&NodeValue>, is_password
     }
 }
 
+/// Appends `depth` levels of two-space indentation directly into `out`.
+///
+/// Uses a simple loop pushing the static slice `"  "` to avoid allocating temporary
+/// padding strings while formatting deeply nested `CompactDsl` trees.
+///
+/// # Inputs
+/// - `out`: Destination string buffer to indent.
+/// - `depth`: Number of two-space indentation levels to append (`0` appends nothing).
 fn write_indent(out: &mut String, depth: usize) {
     for _ in 0..depth {
         out.push_str("  ");
     }
 }
 
+/// Escapes a string slice so it can be safely embedded inside a double-quoted
+/// `CompactDsl` literal on a single line.
+///
+/// Preallocates a buffer matching `input.len()` and transforms special characters:
+/// - `"` becomes `\"`
+/// - `\` becomes `\\`
+/// - `\n`, `\r`, and `\t` become `\n`, `\r`, and `\t` escape sequences
+/// - All other Unicode control characters (`ch.is_control()`) are silently stripped
+///
+/// # Inputs
+/// - `input`: Raw text slice to sanitize and escape.
+///
+/// # Returns
+/// - A new `String` safe for single-line quoted `CompactDsl` output.
 fn escape_dsl_str(input: &str) -> String {
     let mut escaped = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -320,6 +460,17 @@ fn escape_dsl_str(input: &str) -> String {
     escaped
 }
 
+/// Truncates `output` in place so its approximate token count does not exceed
+/// `max_tokens`, appending a trailing truncation notice.
+///
+/// Uses a rough heuristic of `4` characters per token and reserves space for
+/// `"\n# [... truncated to fit token budget ...]\n"`. If `output` exceeds the resulting
+/// character ceiling, walks back to the nearest preceding newline boundary so `CompactDsl`
+/// lines are not cut mid-token, truncates `output`, and appends the notice.
+///
+/// # Inputs
+/// - `output`: Mutable string buffer to truncate in place when over budget.
+/// - `max_tokens`: Approximate maximum token budget (`~4 chars/token`).
 fn apply_token_budget(output: &mut String, max_tokens: usize) {
     // Approximate 4 characters per token, reserving space for the truncation notice.
     const NOTICE: &str = "\n# [... truncated to fit token budget ...]\n";
@@ -343,10 +494,20 @@ fn apply_token_budget(output: &mut String, max_tokens: usize) {
     output.push_str(NOTICE);
 }
 
-/// Encodes a serializable payload into a versioned, checksummed binary wire frame:
-/// `[4B magic "OPTK"][2B schema_version LE][4B byte_len LE][4B crc32 LE][MessagePack body]`
-/// for low-overhead IPC/FFI transport (SPEC §9.1.A).
-// Inside encode_binary_frame:
+/// Encodes a serializable payload into a versioned, CRC32-checksummed binary wire frame:
+/// `[4B magic "OPTK"][2B schema_version LE][4B byte_len LE][4B crc32 LE][MessagePack body]`.
+///
+/// Serializes `payload` with named MessagePack fields via `rmp_serde::to_vec_named`,
+/// computes a CRC32 checksum over the body via `crc32fast::hash`, and writes the 14-byte
+/// little-endian header followed by the body for low-overhead IPC/FFI transport.
+///
+/// # Inputs
+/// - `payload`: Any [`Serialize`] value to frame.
+///
+/// # Returns
+/// - `Ok(Vec<u8>)` containing the complete framed binary packet.
+/// - `Err(OptikosError::Codec)` if MessagePack serialization fails or the body exceeds
+///   `u32::MAX` bytes.
 pub fn encode_binary_frame<T: Serialize>(payload: &T) -> OptikosResult<Vec<u8>> {
     let body = rmp_serde::to_vec_named(payload)
         .map_err(|e| OptikosError::Codec(format!("binary frame encode failed: {e}")))?;
@@ -363,7 +524,25 @@ pub fn encode_binary_frame<T: Serialize>(payload: &T) -> OptikosResult<Vec<u8>> 
     Ok(frame)
 }
 
-/// Decodes and CRC32-verifies a versioned `"OPTK"` binary wire frame back into `T` (SPEC §9.1.A).
+/// Decodes and CRC32-verifies a versioned `"OPTK"` binary wire frame back into `T`.
+///
+/// Validates in order:
+/// 1. Frame length is at least [`BINARY_FRAME_HEADER_LEN`] (`14` bytes) and starts with
+///    [`BINARY_FRAME_MAGIC`] (`"OPTK"`).
+/// 2. The 2-byte little-endian schema version matches [`BINARY_FRAME_SCHEMA_VERSION`].
+/// 3. The slice contains at least `14 + declared_len` bytes.
+/// 4. The CRC32 checksum computed over the MessagePack body matches `declared_crc`.
+///
+/// Once verified, deserializes the body slice into `T` via `rmp_serde::from_slice`.
+///
+/// # Inputs
+/// - `frame`: Raw byte slice containing an encoded `OPTK` frame.
+///
+/// # Returns
+/// - `Ok(T)` containing the decoded payload.
+/// - `Err(OptikosError::Codec)` if the header is invalid, the schema version is
+///   unsupported, the frame is truncated, the CRC32 check fails, or deserialization
+///   fails.
 pub fn decode_binary_frame<T: for<'de> Deserialize<'de>>(frame: &[u8]) -> OptikosResult<T> {
     if frame.len() < BINARY_FRAME_HEADER_LEN || &frame[0..4] != BINARY_FRAME_MAGIC {
         return Err(OptikosError::Codec("invalid OPTK binary frame header".into()));
@@ -399,6 +578,8 @@ pub fn decode_binary_frame<T: for<'de> Deserialize<'de>>(frame: &[u8]) -> Optiko
         .map_err(|e| OptikosError::Codec(format!("binary frame decode failed: {e}")))
 }
 
+/// Unit tests verifying `CompactDsl` password redaction and `OPTK` binary frame
+/// round-tripping and corruption detection.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,6 +587,12 @@ mod tests {
     use crate::role::Role;
     use crate::snapshot::{CaptureScope, CaptureStats};
 
+    /// Verifies that [`encode_snapshot`] renders expected `CompactDsl` headers, node lines,
+    /// physical bounds, and password redaction.
+    ///
+    /// Encodes a synthetic `"Login"` window containing a `PASSWORD`-flagged `"Password"` text
+    /// field with value `"super-secret"` and asserts that the output includes
+    /// `val="[REDACTED]"` and never leaks `"super-secret"`.
     #[test]
     fn renders_compact_dsl_with_bounds_and_redacted_password() {
         let mut snap = UiSnapshot::new(7, 1_700_000_000, "windows", CaptureScope::ActiveWindow);
@@ -440,6 +627,11 @@ mod tests {
         assert!(!dsl.contains("super-secret"));
     }
 
+    /// Verifies that [`encode_binary_frame`] and [`decode_binary_frame`] round-trip a
+    /// [`UiSnapshot`] cleanly and reject corrupted payloads via CRC32 verification.
+    ///
+    /// Encodes a minimal Linux desktop snapshot, decodes it back asserting `snapshot_id` and
+    /// `os` match, then flips the last byte of the frame and asserts decoding returns `Err`.
     #[test]
     fn binary_frame_roundtrips_and_detects_corruption() {
         let snap = UiSnapshot::new(3, 999, "linux", CaptureScope::Desktop);

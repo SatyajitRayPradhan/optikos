@@ -1,11 +1,27 @@
+//! Bottom-up 6-stage semantic tree pruning and pre-order `@ref` numbering pipeline.
+//!
+//! Removes zero-area, offscreen, decorative, and redundant nodes, flattens anonymous
+//! structural wrappers, optionally projects interactive-only subtrees, and assigns
+//! contiguous monotonic `ref_id` handles (`1..=N`) to the surviving [`UiNode`] trees.
+
 use crate::capabilities::Capabilities;
 use crate::hash::normalize_label;
 use crate::node::UiNode;
 use crate::role::Role;
 use crate::snapshot::{CaptureStats, SnapshotOptions};
 
-/// Executes the 6-stage bottom-up semantic pruning pipeline across `roots` and
-/// assigns contiguous pre-order `ref_id` handles (`1..=N`) afterward (SPEC §4.3).
+/// Executes the 6-stage bottom-up semantic pruning pipeline across `roots`, updates
+/// capture statistics, and assigns contiguous pre-order `ref_id` handles (`1..=N`).
+///
+/// Records the node count before and after pruning to update `stats.pruned_nodes_dropped`
+/// and `stats.total_nodes_emitted`, then walks the surviving forest in pre-order to
+/// assign monotonic `ref_id` values starting at `1`.
+///
+/// # Inputs
+/// - `roots`: Mutable vector of root [`UiNode`] trees to prune and number in place.
+/// - `options`: [`SnapshotOptions`] controlling offscreen retention and interactive-only
+///   projection.
+/// - `stats`: Mutable [`CaptureStats`] updated with pruned and emitted node counts.
 pub fn prune_and_number_roots(
     roots: &mut Vec<UiNode>,
     options: &SnapshotOptions,
@@ -34,6 +50,33 @@ pub fn prune_and_number_roots(
 
 /// Recursively prunes `node` bottom-up, returning zero, one, or multiple hoisted nodes
 /// when an anonymous layout wrapper is flattened.
+///
+/// Enforces password redaction via [`UiNode::enforce_password_redaction`], prunes all
+/// children first, and then applies six sequential stages:
+/// 1. **Zero-Area & Offscreen Filtering**: Drops non-root, non-virtualized leaf nodes
+///    with empty bounds, and drops non-root nodes marked `OFFSCREEN` unless
+///    `options.include_offscreen` is `true`.
+/// 2. **Decorative & Empty Node Removal**: Drops non-root leaf `Separator`, `Image`, or
+///    `Label` nodes lacking text metadata and interactive capabilities.
+/// 3. **Redundant Child Label Deduplication**: Clears children of collapsible parents
+///    whose descendants only repeat the parent's normalized label.
+/// 4. **Anonymous Container Hoisting**: Flattens non-root structural wrappers without
+///    semantic payload, interactive flags, or `VIRTUALIZED` capability by returning their
+///    children directly.
+/// 5. **Single-Child Pass-Through Collapse**: Collapses non-root, non-interactive nodes
+///    without semantic payload that wrap a single child of the same [`Role`].
+/// 6. **Interactive-Only Projection**: When `options.interactive_only` is `true`, drops
+///    non-root leaf `Label`, `Heading`, `Image`, or `Separator` nodes that are neither
+///    interactive nor focusable.
+///
+/// # Inputs
+/// - `node`: Owned [`UiNode`] to prune recursively.
+/// - `options`: [`SnapshotOptions`] governing pruning behavior.
+/// - `is_root`: `true` for top-level window roots so they are never dropped or hoisted.
+///
+/// # Returns
+/// - A `Vec<UiNode>` containing `0` nodes (dropped), `1` node (retained), or `1+`
+///   hoisted children when a wrapper is flattened.
 fn prune_node(mut node: UiNode, options: &SnapshotOptions, is_root: bool) -> Vec<UiNode> {
     node.enforce_password_redaction();
 
@@ -110,6 +153,16 @@ fn prune_node(mut node: UiNode, options: &SnapshotOptions, is_root: bool) -> Vec
     vec![node]
 }
 
+/// Returns `true` if `node` carries any non-empty user-facing text metadata or value.
+///
+/// Checks `name`, `description`, and `placeholder` for non-whitespace content, or
+/// whether `value` is `Some`.
+///
+/// # Inputs
+/// - `node`: The [`UiNode`] to inspect.
+///
+/// # Returns
+/// - `true` if any text field is non-empty or `value` is present; `false` otherwise.
 fn has_text_metadata(node: &UiNode) -> bool {
     node.name.as_deref().is_some_and(|s| !s.trim().is_empty())
         || node
@@ -123,6 +176,18 @@ fn has_text_metadata(node: &UiNode) -> bool {
         || node.value.is_some()
 }
 
+/// Returns `true` if `node` carries text metadata, a keyboard shortcut, or a developer
+/// `automation_id`.
+///
+/// Used by wrapper flattening and pass-through collapse stages to avoid discarding
+/// containers that hold meaningful labels, accelerators, or stable automation identifiers.
+///
+/// # Inputs
+/// - `node`: The [`UiNode`] to inspect.
+///
+/// # Returns
+/// - `true` if [`has_text_metadata`] is `true` or `shortcut`/`automation_id` contains
+///   non-whitespace text; `false` otherwise.
 fn has_semantic_payload(node: &UiNode) -> bool {
     has_text_metadata(node)
         || node
@@ -132,6 +197,22 @@ fn has_semantic_payload(node: &UiNode) -> bool {
         || node.automation_id().is_some_and(|s| !s.trim().is_empty())
 }
 
+/// Returns `true` if `children` consists exclusively of non-interactive leaf
+/// [`Role::Label`] nodes whose combined normalized text matches `norm_parent_name`.
+///
+/// Joins each child's normalized accessible name with a single space and compares the
+/// result case-insensitively (`eq_ignore_ascii_case`) against `norm_parent_name`. Used by
+/// Stage 3 of `prune_node` to eliminate duplicated inner text labels inside controls such
+/// as buttons.
+///
+/// # Inputs
+/// - `children`: Slice of child [`UiNode`] entries to inspect.
+/// - `norm_parent_name`: Normalized accessible name of the parent control.
+///
+/// # Returns
+/// - `true` when `children` is non-empty, every child is a non-interactive leaf `Label`,
+///   and the space-joined normalized child text equals `norm_parent_name` ignoring ASCII
+///   case; `false` otherwise.
 fn all_children_are_redundant_labels(children: &[UiNode], norm_parent_name: &str) -> bool {
     if children.is_empty() {
         return false;
@@ -156,6 +237,15 @@ fn all_children_are_redundant_labels(children: &[UiNode], norm_parent_name: &str
     !combined.is_empty() && combined.eq_ignore_ascii_case(norm_parent_name)
 }
 
+/// Recursively assigns contiguous monotonic `ref_id` handles in depth-first pre-order.
+///
+/// Sets `node.ref_id` to `*next_ref`, increments `*next_ref` with saturating addition,
+/// and visits each child in sibling order so `@ref` IDs match the top-to-bottom reading
+/// order of `CompactDsl` output.
+///
+/// # Inputs
+/// - `node`: Mutable [`UiNode`] to number along with its descendants.
+/// - `next_ref`: Running monotonic counter incremented for each visited node.
 fn assign_preorder_refs(node: &mut UiNode, next_ref: &mut u32) {
     node.ref_id = *next_ref;
     *next_ref = next_ref.saturating_add(1);
@@ -164,11 +254,22 @@ fn assign_preorder_refs(node: &mut UiNode, next_ref: &mut u32) {
     }
 }
 
+/// Unit tests verifying wrapper flattening, duplicate label collapsing, decorative node
+/// removal, pre-order `@ref` numbering, and `interactive_only` projection in
+/// [`prune_and_number_roots`].
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::geometry::BoundingBox;
 
+    /// Verifies that anonymous structural wrappers (`Group`/`Pane`), empty decorative images,
+    /// and duplicate inner button labels are pruned in a single pass with accurate statistics.
+    ///
+    /// Constructs a 6-node tree (`Window -> Group -> Pane -> [Button("Submit") ->
+    /// Label("Submit"), Image]`), runs [`prune_and_number_roots`], and asserts:
+    /// - Only the `Window` (`ref_id = 1`) and `Button` (`ref_id = 2`) survive.
+    /// - The button's redundant inner `Label` is removed.
+    /// - `stats.total_nodes_emitted` equals `2` and `stats.pruned_nodes_dropped` equals `4`.
     #[test]
     fn flattens_anonymous_wrappers_and_collapses_duplicate_button_label() {
         let mut win = UiNode::new(Role::Window, Capabilities::empty());
@@ -209,6 +310,12 @@ mod tests {
         assert_eq!(stats.pruned_nodes_dropped, 4);
     }
 
+    /// Verifies that enabling `SnapshotOptions::interactive_only` removes static
+    /// non-interactive headings while retaining interactive controls.
+    ///
+    /// Builds a `Window` containing a static `Heading("Welcome")` and a clickable
+    /// `Button("Continue")`, prunes with `interactive_only: true`, and asserts only the
+    /// `Button` remains as a child of the window.
     #[test]
     fn interactive_only_strips_static_labels_and_headings() {
         let mut win = UiNode::new(Role::Window, Capabilities::empty());

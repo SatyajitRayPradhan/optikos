@@ -1,3 +1,7 @@
+# Package metadata for the `optikos-testapp` GUI test harness binary crate.
+# All standard metadata fields are inherited from the root workspace `Cargo.toml`
+# (`[workspace.package]`) so versioning, edition, licensing, and repo URLs stay
+# synchronized across every crate in the workspace.
 [package]
 name = "optikos-testapp"
 version.workspace = true
@@ -6,5 +10,9 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 
+# Runtime dependencies for the test application UI.
+# `eframe` (inherited from `[workspace.dependencies]`) provides the cross-platform
+# native windowing and immediate-mode GUI (`egui`) framework used to render controls
+# for exercising Optikos capture and action flows.
 [dependencies]
 eframe.workspace = true

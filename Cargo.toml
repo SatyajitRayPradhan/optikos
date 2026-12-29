@@ -1,3 +1,4 @@
+# Optikos workspace manifest defining crate membership, shared metadata, and centralized dependency versions.
 [workspace]
 resolver = "3"
 members = [
@@ -10,6 +11,7 @@ members = [
     "crates/optikos-testapp",
 ]
 
+# Shared package metadata inherited across workspace member crates.
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
@@ -22,9 +24,13 @@ readme = "README.md"
 keywords = ["accessibility", "ui-automation", "ai-agents", "mcp", "screen-reader"]
 categories = ["accessibility", "os", "api-bindings"]
 
+# Centralized dependency definitions shared across workspace crates.
 [workspace.dependencies]
+# Serialization framework with derive macros for Optikos data models and IPC payloads.
 serde = { version = "1.0.229", features = ["derive"] }
+# JSON serialization and deserialization for configs, MCP messages, and C-ABI payloads.
 serde_json = "1.0.154"
+# Win32 bindings for UI Automation, COM/OLE, DPI scaling, windowing, and input injection.
 windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -39,16 +45,29 @@ windows = { version = "0.101", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_HiDpi",
 ] }
+# Core Windows runtime types, COM interface utilities, and HRESULT/error support.
 windows-core = "0.101"
+# Generates the C/C++ header (`optikos.h`) from the Rust FFI layer for external bindings.
 cbindgen = "0.29.4"
+# Derive macros for structured, ergonomic error enums across crates.
 thiserror = "2.0.12"
+# Type-safe C-style bitflag structs with Serde support for capability and state masks.
 bitflags = { version = "2.9.0", features = ["serde"] }
+# High-speed non-cryptographic XXH3 hashing for fast snapshot diffing and node fingerprinting.
 xxhash-rust = { version = "0.8.15", features = ["xxh3"] }
+# Pure-Rust D-Bus client (with blocking API) for Linux AT-SPI2 accessibility integration.
 zbus = { version = "5.5", features = ["blocking-api"] }
+# Pure-Rust X11 bindings with XTEST and RandR extensions for Linux input and display queries.
 x11rb = { version = "0.13", features = ["xtest", "randr"] }
+# Regular expression engine for selector matching and text filtering.
 regex = "1"
+# MessagePack binary serialization format via Serde for compact payload encoding.
 rmp-serde = "1.3"
+# Fast CRC32 checksum computation for integrity checks on binary buffers and frames.
 crc32fast = "1.4"
+# Async runtime supporting multi-threaded scheduling, networking, I/O, timers, sync, and signals.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+# Benchmarking framework for measuring perception, diffing, and serialization performance.
 criterion = "0.8.2"
+# Immediate-mode GUI framework with AccessKit enabled, used by the Optikos test harness app.
 eframe = { version = "0.31", features = ["accesskit"] }

@@ -1,3 +1,9 @@
+//! Minimal HTTP and Server-Sent Events (SSE) transport for the `optikos` MCP server.
+//!
+//! Exposes a lightweight Model Context Protocol (MCP) endpoint over TCP, pairing a
+//! `GET /sse` event stream with a `POST /message` JSON-RPC 2.0 handler so remote clients
+//! can invoke UI perception and actuation commands and receive broadcast responses.
+
 use std::sync::Arc;
 
 use optikos_core::driver::PlatformDriver;
@@ -6,9 +12,33 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, Mutex};
 
-/// Minimal HTTP/SSE server exposing:
-/// - `GET /sse`: Server-Sent Events stream advertising `/message`
-/// - `POST /message`: JSON-RPC 2.0 handler routed into `handler`
+/// Starts a minimal HTTP/SSE server exposing the `optikos` MCP JSON-RPC 2.0 interface.
+///
+/// Binds a [`TcpListener`] to `bind_addr`, wraps `driver` in an async [`Mutex`], shares
+/// `handler` behind an [`Arc`], and creates a [`broadcast`] channel (capacity `64`) to
+/// fan out JSON-RPC responses to connected SSE listeners. Spawns a [`handle_http_conn`]
+/// task for each accepted TCP connection.
+///
+/// Exposed endpoints:
+/// - `GET /sse`: Opens a Server-Sent Events stream advertising `/message` via an initial
+///   `endpoint` event, then forwards subsequent JSON-RPC responses as `message` events.
+/// - `POST /message`: Parses a JSON-RPC 2.0 request body, invokes `handler` with exclusive
+///   access to `driver`, broadcasts the serialized response to SSE subscribers, and returns
+///   it in the HTTP response body.
+///
+/// # Inputs
+/// - `bind_addr`: Socket address string to bind (for example, `"127.0.0.1:3777"`).
+/// - `driver`: Heap-allocated [`PlatformDriver`] shared across incoming requests.
+/// - `handler`: Callback executing a parsed JSON-RPC 2.0 request against the active
+///   [`PlatformDriver`] and returning the JSON-RPC response payload.
+///
+/// # Returns
+/// - Loops indefinitely handling connections; returns only if binding or accepting a TCP
+///   connection fails.
+///
+/// # Errors
+/// - Returns [`OptikosError::Driver`] if binding `bind_addr` or accepting an incoming TCP
+///   connection fails.
 pub async fn run_mcp_sse<F>(
     bind_addr: &str,
     driver: Box<dyn PlatformDriver>,
@@ -41,6 +71,33 @@ where
     }
 }
 
+/// Handles a single incoming HTTP connection for the MCP SSE server.
+///
+/// Reads up to 64 KiB from `stream`, parses the HTTP request line (method and path), and
+/// routes the connection:
+/// - `GET /sse`: Subscribes to `tx`, writes `text/event-stream` headers along with the
+///   initial `event: endpoint` / `data: /message` frame, and streams every broadcast
+///   message as `event: message` until the client disconnects or writing fails.
+/// - `POST /message`: Extracts the body after `\r\n\r\n`, parses it as JSON-RPC 2.0
+///   (returning HTTP `400 Bad Request` with JSON-RPC error code `-32700` on parse failure),
+///   locks `driver` to invoke `handler`, broadcasts the serialized response via `tx`, and
+///   replies with HTTP `200 OK` and `application/json`.
+/// - All other methods or paths: Replies with HTTP `404 Not Found`.
+///
+/// # Inputs
+/// - `stream`: Accepted [`TcpStream`] for the HTTP client connection.
+/// - `driver`: Shared [`PlatformDriver`] guarded by an async [`Mutex`].
+/// - `handler`: Shared JSON-RPC 2.0 dispatch callback.
+/// - `tx`: Broadcast channel sender used to fan out JSON-RPC responses to `GET /sse`
+///   subscribers.
+///
+/// # Returns
+/// - `Ok(())` when the client closes cleanly (0 bytes read), finishes an HTTP request, or
+///   disconnects from the SSE stream.
+///
+/// # Errors
+/// - Returns [`OptikosError::Driver`] if reading from `stream`, writing SSE headers, or
+///   writing the HTTP `200 OK` response fails.
 async fn handle_http_conn<F>(
     mut stream: TcpStream,
     driver: Arc<Mutex<Box<dyn PlatformDriver>>>,

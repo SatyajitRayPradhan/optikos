@@ -1,3 +1,10 @@
+# optikos-linux: Linux platform driver crate for Optikos.
+#
+# Implements the `optikos-core` `PlatformDriver` abstraction on Linux using AT-SPI2
+# over D-Bus (`zbus`) and X11 window/input integration (`x11rb`), gated behind
+# `cfg(target_os = "linux")` so the crate compiles as a clean stub on non-Linux hosts.
+# Uses `xxhash-rust` for deterministic node/window identifier hashing.
+
 [package]
 name = "optikos-linux"
 version.workspace = true

@@ -1,23 +1,54 @@
+//! Screen-space geometry primitives and DPI coordinate conversion utilities for
+//! `optikos-core`.
+//!
+//! Defines [`Point`], [`BoundingBox`], and display topology types used to represent both
+//! physical virtual-desktop pixels (including negative coordinates for multi-monitor
+//! layouts) and DPI-normalized logical points/DIPs.
+
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-/// 2D physical screen coordinate in virtual-desktop pixels relative to the
-/// primary display's top-left `(0, 0)` origin (supports negative coordinates
-/// for monitors positioned left of or above the primary display, SPEC §7.4).
+/// 2D physical screen coordinate in virtual-desktop pixels relative to the primary
+/// display's top-left `(0, 0)` origin.
+///
+/// Uses signed `i32` components to support negative coordinates for monitors positioned
+/// left of or above the primary display.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct Point {
+    /// Horizontal physical coordinate in virtual-desktop pixels.
     pub x: i32,
+    /// Vertical physical coordinate in virtual-desktop pixels.
     pub y: i32,
 }
 
 impl Point {
+    /// Constructs a new [`Point`] from physical `(x, y)` coordinates.
+    ///
+    /// Const-compatible convenience constructor so callers can initialize screen coordinates
+    /// in static or compile-time contexts.
+    ///
+    /// # Inputs
+    /// - `x`: Horizontal physical coordinate in virtual-desktop pixels.
+    /// - `y`: Vertical physical coordinate in virtual-desktop pixels.
+    ///
+    /// # Returns
+    /// - A [`Point`] set to `(x, y)`.
     #[must_use]
     pub const fn new(x: i32, y: i32) -> Self {
         Self { x, y }
     }
 }
 
+/// Formats a [`Point`] as `(x,y)` without spaces for compact diagnostics and `CompactDsl`
+/// output.
+///
+/// # Inputs
+/// - `&self`: The [`Point`] to format.
+/// - `f`: Destination [`fmt::Formatter`].
+///
+/// # Returns
+/// - `fmt::Result` propagated from writing to `f`.
 impl fmt::Display for Point {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "({},{})", self.x, self.y)
@@ -25,7 +56,11 @@ impl fmt::Display for Point {
 }
 
 /// Screen-space bounding rectangle capturing both physical device pixels and
-/// DPI-independent logical points/DIPs (SPEC §3.3.C, §7.4).
+/// DPI-independent logical points/DIPs.
+///
+/// Stores precomputed click-target center coordinates (`center_x`, `center_y`) alongside
+/// the monitor `scale_factor` so downstream actuation and codec layers avoid repeated DPI
+/// conversions.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct BoundingBox {
     /// Physical left edge in virtual-desktop pixels.
@@ -49,15 +84,30 @@ pub struct BoundingBox {
     /// Monitor scale factor (`1.0` = 100% / 96 DPI, `2.0` = 200% / Retina).
     pub scale_factor: f32,
 
-    /// Pre-computed physical click target center X coordinate.
+    /// Precomputed physical click target center X coordinate.
     pub center_x: i32,
-    /// Pre-computed physical click target center Y coordinate.
+    /// Precomputed physical click target center Y coordinate.
     pub center_y: i32,
 }
 
 impl BoundingBox {
-    /// Constructs a `BoundingBox` from physical virtual-desktop pixels and a
-    /// display `scale_factor`, computing logical coordinates and center point.
+    /// Constructs a [`BoundingBox`] from physical virtual-desktop pixels and a display
+    /// `scale_factor`, computing logical coordinates and the physical center point.
+    ///
+    /// Non-positive or non-finite `scale_factor` values safely fall back to `1.0` to avoid
+    /// division by zero or `NaN` propagation. Center coordinates are computed with saturating
+    /// integer addition.
+    ///
+    /// # Inputs
+    /// - `x`: Physical left edge in virtual-desktop pixels.
+    /// - `y`: Physical top edge in virtual-desktop pixels.
+    /// - `width`: Physical width in pixels.
+    /// - `height`: Physical height in pixels.
+    /// - `scale_factor`: Display DPI scale factor (`> 0.0` and finite; otherwise defaults to
+    ///   `1.0`).
+    ///
+    /// # Returns
+    /// - A [`BoundingBox`] populated with physical, logical, scale, and center coordinates.
     #[must_use]
     pub fn from_physical(x: i32, y: i32, width: u32, height: u32, scale_factor: f32) -> Self {
         let safe_scale = if scale_factor > 0.0 && scale_factor.is_finite() {
@@ -85,7 +135,24 @@ impl BoundingBox {
         }
     }
 
-    /// Constructs a `BoundingBox` from logical points/DIPs and a display `scale_factor`.
+    /// Constructs a [`BoundingBox`] from DPI-independent logical points/DIPs and a display
+    /// `scale_factor`, rounding physical coordinates to the nearest pixel.
+    ///
+    /// Non-positive or non-finite `scale_factor` values safely fall back to `1.0`. Negative
+    /// logical dimensions are clamped to `0.0` before scaling to unsigned physical `width` and
+    /// `height`.
+    ///
+    /// # Inputs
+    /// - `logical_x`: Logical left edge in DIPs / points.
+    /// - `logical_y`: Logical top edge in DIPs / points.
+    /// - `logical_width`: Logical width in DIPs / points (clamped to `>= 0.0`).
+    /// - `logical_height`: Logical height in DIPs / points (clamped to `>= 0.0`).
+    /// - `scale_factor`: Display DPI scale factor (`> 0.0` and finite; otherwise defaults to
+    ///   `1.0`).
+    ///
+    /// # Returns
+    /// - A [`BoundingBox`] populated with rounded physical, exact logical, scale, and center
+    ///   coordinates.
     #[must_use]
     pub fn from_logical(
         logical_x: f32,
@@ -123,13 +190,31 @@ impl BoundingBox {
         }
     }
 
-    /// Returns `true` if either physical dimension is zero.
+    /// Returns `true` if either physical dimension (`width` or `height`) is zero.
+    ///
+    /// Useful for pruning degenerate or collapsed layout nodes and skipping invalid pointer
+    /// synthesis targets.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`BoundingBox`] to inspect.
+    ///
+    /// # Returns
+    /// - `true` when `width == 0 || height == 0`; `false` otherwise.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.width == 0 || self.height == 0
     }
 
-    /// Returns the physical right edge (`x + width`, saturating on overflow).
+    /// Returns the physical right edge (`x + width`) in virtual-desktop pixels, saturating on
+    /// `i32` overflow.
+    ///
+    /// Clamps `width` to `i32::MAX` before performing saturating addition with `x`.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`BoundingBox`] to inspect.
+    ///
+    /// # Returns
+    /// - The saturating physical right edge coordinate (`i32`).
     #[must_use]
     pub const fn right(&self) -> i32 {
         let w = if self.width > i32::MAX as u32 {
@@ -140,7 +225,16 @@ impl BoundingBox {
         self.x.saturating_add(w)
     }
 
-    /// Returns the physical bottom edge (`y + height`, saturating on overflow).
+    /// Returns the physical bottom edge (`y + height`) in virtual-desktop pixels, saturating
+    /// on `i32` overflow.
+    ///
+    /// Clamps `height` to `i32::MAX` before performing saturating addition with `y`.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`BoundingBox`] to inspect.
+    ///
+    /// # Returns
+    /// - The saturating physical bottom edge coordinate (`i32`).
     #[must_use]
     pub const fn bottom(&self) -> i32 {
         let h = if self.height > i32::MAX as u32 {
@@ -151,13 +245,36 @@ impl BoundingBox {
         self.y.saturating_add(h)
     }
 
-    /// Returns the pre-computed physical click target center point.
+    /// Returns the precomputed physical click-target center coordinate as a [`Point`].
+    ///
+    /// Wraps `self.center_x` and `self.center_y` in a `const fn` constructor without
+    /// recomputing midpoint arithmetic. If [`BoundingBox::clamp_center_to_viewport`] has been
+    /// called, this returns the clamped visible center instead of the raw geometric midpoint.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`BoundingBox`] to query.
+    ///
+    /// # Returns
+    /// - A [`Point`] at `(self.center_x, self.center_y)`.
     #[must_use]
     pub const fn center(&self) -> Point {
         Point::new(self.center_x, self.center_y)
     }
 
-    /// Returns `true` if physical point `(px, py)` lies within `[x, right) x [y, bottom)`.
+    /// Returns `true` if physical point `(px, py)` lies within the half-open rectangle
+    /// `[x, right) × [y, bottom)`.
+    ///
+    /// Always returns `false` when `self` is empty (`width == 0` or `height == 0`). Uses
+    /// half-open upper bounds so adjacent non-overlapping rectangles do not claim shared
+    /// boundary pixels.
+    ///
+    /// # Inputs
+    /// - `&self`: The [`BoundingBox`] to test against.
+    /// - `px`: Physical horizontal coordinate in virtual-desktop pixels.
+    /// - `py`: Physical vertical coordinate in virtual-desktop pixels.
+    ///
+    /// # Returns
+    /// - `true` when `self` is non-empty and `(px, py)` falls inside `[x, right) × [y, bottom)`.
     #[must_use]
     pub const fn contains_point(&self, px: i32, py: i32) -> bool {
         !self.is_empty()
@@ -168,6 +285,17 @@ impl BoundingBox {
     }
 
     /// Returns `true` if `self` lies completely inside `container` in physical pixels.
+    ///
+    /// Returns `false` if either rectangle is empty. Compares left/top edges with `>=` and
+    /// saturating right/bottom edges with `<=`, so exact edge alignment counts as contained.
+    ///
+    /// # Inputs
+    /// - `&self`: The inner [`BoundingBox`] to test.
+    /// - `container`: The outer [`BoundingBox`] expected to enclose `self`.
+    ///
+    /// # Returns
+    /// - `true` when both rectangles are non-empty and `self` fits completely inside
+    ///   `container`; `false` otherwise.
     #[must_use]
     pub const fn is_within(&self, container: &Self) -> bool {
         !self.is_empty()
@@ -178,8 +306,21 @@ impl BoundingBox {
             && self.bottom() <= container.bottom()
     }
 
-    /// Computes the visible intersection rectangle between `self` and `viewport`,
-    /// returning `None` if the two rectangles do not overlap.
+    /// Computes the visible intersection rectangle between `self` and `viewport`, preserving
+    /// `self.scale_factor`.
+    ///
+    /// Computes overlapping bounds via `max` on left/top and `min` on right/bottom. Returns
+    /// `None` if the rectangles are disjoint, touch only along an edge, or produce dimensions
+    /// that cannot fit in `u32`.
+    ///
+    /// # Inputs
+    /// - `&self`: The subject [`BoundingBox`].
+    /// - `viewport`: The clipping [`BoundingBox`] (for example, a scroll container or monitor
+    ///   bounds).
+    ///
+    /// # Returns
+    /// - `Some(BoundingBox)` representing the overlapping region constructed via
+    ///   [`BoundingBox::from_physical`], or `None` if there is no positive-area overlap.
     #[must_use]
     pub fn intersect(&self, viewport: &Self) -> Option<Self> {
         let left = self.x.max(viewport.x);
@@ -196,8 +337,14 @@ impl BoundingBox {
         Some(Self::from_physical(left, top, width, height, self.scale_factor))
     }
 
-    /// Updates `center_x` and `center_y` to the center of the visible intersection
-    /// with `viewport` so partially scrolled controls remain clickable (SPEC §3.3.C).
+    /// Updates `center_x` and `center_y` to the midpoint of the visible intersection between
+    /// `self` and `viewport` so partially scrolled controls remain clickable.
+    ///
+    /// When `self` does not overlap `viewport`, leaves `center_x` and `center_y` unchanged.
+    ///
+    /// # Inputs
+    /// - `&mut self`: The [`BoundingBox`] whose click target center should be updated.
+    /// - `viewport`: The visible clipping [`BoundingBox`].
     pub fn clamp_center_to_viewport(&mut self, viewport: &Self) {
         if let Some(visible) = self.intersect(viewport) {
             self.center_x = visible.center_x;
@@ -206,13 +353,25 @@ impl BoundingBox {
     }
 }
 
+/// Formats a [`BoundingBox`] as `(x,y,width,height)` in physical virtual-desktop pixels
+/// without spaces for compact diagnostics and `CompactDsl` output.
+///
+/// # Inputs
+/// - `&self`: The [`BoundingBox`] to format.
+/// - `f`: Destination [`fmt::Formatter`].
+///
+/// # Returns
+/// - `fmt::Result` propagated from writing to `f`.
 impl fmt::Display for BoundingBox {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "({},{},{},{})", self.x, self.y, self.width, self.height)
     }
 }
 
-/// Active physical monitor geometry and DPI scaling metadata (SPEC §3.4.A, §7.4).
+/// Active physical monitor geometry and DPI scaling metadata.
+///
+/// Reported inside [`crate::driver::PermissionReport::displays`] and snapshot context so
+/// callers can map physical virtual-desktop coordinates to individual monitors.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DisplayInfo {
     /// OS-assigned display identifier.
@@ -225,10 +384,18 @@ pub struct DisplayInfo {
     pub is_primary: bool,
 }
 
+/// Unit tests verifying [`BoundingBox`] DPI scaling, center calculation, negative
+/// multi-monitor coordinates, and viewport clamping.
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Verifies that [`BoundingBox::from_physical`] accurately computes logical coordinates,
+    /// the physical center point, and `Display` formatting at `2.0x` DPI scaling.
+    ///
+    /// Constructs a box at `(200, 400)` with size `120×40` and `scale_factor = 2.0`, asserting
+    /// logical bounds `(100.0, 200.0, 60.0, 20.0)`, center `(260, 420)`, and formatted string
+    /// `"(200,400,120,40)"`.
     #[test]
     fn physical_to_logical_and_center_calculation() {
         let box_200 = BoundingBox::from_physical(200, 400, 120, 40, 2.0);
@@ -240,6 +407,12 @@ mod tests {
         assert_eq!(box_200.to_string(), "(200,400,120,40)");
     }
 
+    /// Verifies half-open point containment on negative left-monitor coordinates and center
+    /// clamping against a clipping viewport.
+    ///
+    /// Places a `100×40` button at `(-500, 100)` (`x ∈ [-500, -400)`), confirms `(-450, 120)`
+    /// is inside while `(-400, 120)` is excluded, clamps it against a viewport spanning
+    /// `x ∈ [-460, 0)`, and asserts the clamped center moves to `(-430, 120)`.
     #[test]
     fn negative_coordinates_and_viewport_clamping() {
         let left_monitor_btn = BoundingBox::from_physical(-500, 100, 100, 40, 1.0);

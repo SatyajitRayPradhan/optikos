@@ -1,3 +1,10 @@
+//! Push-based macOS Accessibility event streaming via `AXObserver` and `CFRunLoop`.
+//!
+//! Spawns a dedicated background thread (`optikos-mac-events`) that tracks the
+//! frontmost application PID, attaches an `AXObserver` for accessibility notifications,
+//! and publishes normalized [`optikos_core::event::UiEvent`] values into a bounded
+//! [`optikos_core::event::EventStream`]. Compiled exclusively on `target_os = "macos"`.
+
 #![cfg(target_os = "macos")]
 
 use std::ffi::c_void;
@@ -23,6 +30,10 @@ use crate::ax_sys::{
 };
 use crate::tree::frontmost_app_pid;
 
+/// macOS Accessibility notification names registered on each attached `AXObserver`.
+///
+/// Tracks focus changes (`AXFocusedUIElementChanged`), value edits (`AXValueChanged`),
+/// title updates (`AXTitleChanged`), and new window creation (`AXWindowCreated`).
 const OBSERVED_NOTIFICATIONS: &[&str] = &[
     "AXFocusedUIElementChanged",
     "AXValueChanged",
@@ -30,14 +41,32 @@ const OBSERVED_NOTIFICATIONS: &[&str] = &[
     "AXWindowCreated",
 ];
 
+/// Heap-allocated callback context passed as the raw `refcon` pointer to
+/// `AXObserverAddNotification` and freed when [`ActiveObserver`] drops.
 struct ObserverContext {
+    /// Bounded publisher handle used to forward normalized [`UiEvent`] values.
     publisher: EventPublisher,
+    /// POSIX process ID of the application currently being observed.
     pid: i32,
+    /// Whether `AXFocusedUIElementChanged` notifications should emit
+    /// [`UiEvent::FocusChanged`] events.
     include_focus: bool,
 }
 
 /// Spawns a background `CFRunLoop` thread hosting an `AXObserver` for push-based
-/// macOS accessibility notifications into an `optikos_core::EventStream` (SPEC §7.3.B, §10.3).
+/// macOS accessibility notifications into an [`EventStream`].
+///
+/// Creates a bounded channel sized to `DEFAULT_EVENT_CHANNEL_CAPACITY`, then starts a
+/// thread named `"optikos-mac-events"` that polls `frontmost_app_pid()`, drops and
+/// re-attaches [`ActiveObserver`] whenever the frontmost app changes, and pumps
+/// `CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, true)` in a loop to deliver push
+/// callbacks while noticing app switches within ~250 ms.
+///
+/// # Inputs
+/// - `filter`: [`EventFilter`] controlling which event categories are delivered.
+///
+/// # Returns
+/// - `Ok(EventStream)` bound to the background observer thread.
 pub fn subscribe_mac_events(filter: EventFilter) -> OptikosResult<EventStream> {
     let include_focus = filter.include_focus;
     let (publisher, stream) = EventStream::bounded(DEFAULT_EVENT_CHANNEL_CAPACITY, filter);
@@ -73,14 +102,36 @@ pub fn subscribe_mac_events(filter: EventFilter) -> OptikosResult<EventStream> {
     Ok(stream)
 }
 
+/// RAII owner of an attached macOS `AXObserver`, its target application element, its
+/// registered notification names, and its heap-allocated [`ObserverContext`].
+///
+/// Ensures notifications are unregistered, the run-loop source is removed, and the raw
+/// `context_ptr` allocation is freed cleanly on drop.
 struct ActiveObserver {
+    /// Owned `AXObserverRef` listening for notifications on `app_elem`.
     observer: CfRef,
+    /// Owned `AXUIElementRef` representing the observed application process.
     app_elem: CfRef,
+    /// `CFString` notification names that were successfully registered and must be
+    /// removed on drop.
     notifications: Vec<CfRef>,
+    /// Raw pointer to the boxed [`ObserverContext`] shared with `ax_observer_callback`.
     context_ptr: *mut ObserverContext,
 }
 
 impl ActiveObserver {
+    /// Creates an `AXObserver` for `pid`, registers [`OBSERVED_NOTIFICATIONS`] on the
+    /// application's `AXUIElement`, and attaches its run-loop source to the current
+    /// thread's `CFRunLoop`.
+    ///
+    /// # Inputs
+    /// - `pid`: POSIX process ID of the application to observe.
+    /// - `publisher`: [`EventPublisher`] cloned into the callback's [`ObserverContext`].
+    /// - `include_focus`: Whether focus-change notifications should be published.
+    ///
+    /// # Returns
+    /// - `Some(ActiveObserver)` if the application element and observer were created
+    ///   successfully; `None` otherwise.
     fn attach(pid: i32, publisher: EventPublisher, include_focus: bool) -> Option<Self> {
         let app_elem = CfRef::new(unsafe { AXUIElementCreateApplication(pid) })?;
 
@@ -132,6 +183,9 @@ impl ActiveObserver {
     }
 }
 
+/// Unregisters all subscribed notifications, detaches the observer's run-loop source
+/// from the current thread's `CFRunLoop`, and reclaims `context_ptr` via
+/// `Box::from_raw`.
 impl Drop for ActiveObserver {
     fn drop(&mut self) {
         for notif in &self.notifications {
@@ -161,6 +215,20 @@ impl Drop for ActiveObserver {
     }
 }
 
+/// C-ABI callback invoked by macOS `AXObserver` whenever a subscribed notification
+/// fires on the observed application.
+///
+/// Safely ignores null `refcon` or `element` pointers. Reads the notification name via
+/// `cf_to_string`, builds an [`EventNodeSummary`] via `summarize_ax_element`, captures
+/// the current Unix epoch timestamp in milliseconds, and publishes
+/// [`UiEvent::FocusChanged`] for `"AXFocusedUIElementChanged"` when
+/// `ctx.include_focus` is `true`.
+///
+/// # Inputs
+/// - `_observer`: Triggering `AXObserverRef` (unused).
+/// - `element`: `AXUIElementRef` associated with the notification.
+/// - `notification`: `CFStringRef` naming the fired Accessibility notification.
+/// - `refcon`: Raw pointer to the owning [`ObserverContext`].
 extern "C" fn ax_observer_callback(
     _observer: AXObserverRef,
     element: AXUIElementRef,
@@ -194,6 +262,15 @@ extern "C" fn ax_observer_callback(
     }
 }
 
+/// Queries `AXRole`, `AXSubrole`, and `AXTitle` in a single batched IPC call and builds
+/// an [`EventNodeSummary`] for an event payload.
+///
+/// # Inputs
+/// - `elem`: Target `AXUIElementRef` reported by the Accessibility observer.
+///
+/// # Returns
+/// - [`EventNodeSummary`] populated with the mapped [`Role`],
+///   [`Capabilities::FOCUSED`], optional title, and `stable_hash: 0`.
 fn summarize_ax_element(elem: AXUIElementRef) -> EventNodeSummary {
     let vals = unsafe { ax_copy_multi_attrs(elem, &["AXRole", "AXSubrole", "AXTitle"]) };
     let ax_role = vals[0]

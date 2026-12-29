@@ -1,3 +1,8 @@
+# optikos-mac: macOS platform driver crate for Optikos.
+#
+# Implements the `optikos-core` `PlatformDriver` abstraction on macOS using native
+# accessibility APIs (ApplicationServices / AXUIElement) and event synthesis, compiling
+# cleanly as a stub on non-macOS hosts.
 [package]
 name = "optikos-mac"
 version.workspace = true

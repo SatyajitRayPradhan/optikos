@@ -1,22 +1,33 @@
+# Standalone `cargo-fuzz` harness crate for `optikos-core` and `optikos-ffi`.
+#
+# Not published to crates.io and isolated from the root workspace via `[workspace]`
+# below so nightly-only libFuzzer tooling never interferes with normal builds.
+# Run targets with: `cargo +nightly fuzz run <target_name>`
+
 [package]
 name = "optikos-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2021"
 
+# Marks this crate for discovery by `cargo-fuzz`.
 [package.metadata]
 cargo-fuzz = true
 
 [dependencies]
+# libFuzzer driver harness (`fuzz_target!` macro).
 libfuzzer-sys = "0.4.13"
+# Used by fuzz targets that verify hashing / checksum invariants.
 crc32fast = "1.4"
+# Local workspace crates under fuzz test.
 optikos-core = { path = "../crates/optikos-core" }
 optikos-ffi = { path = "../crates/optikos-ffi" }
 
-# Prevent this from interfering with workspaces
+# Prevent this from interfering with workspaces.
 [workspace]
 members = ["."]
 
+# Fuzz target: exercises `optikos-core` selector parsing against arbitrary inputs.
 [[bin]]
 name = "selector_parse"
 path = "fuzz_targets/selector_parse.rs"
@@ -24,6 +35,7 @@ test = false
 doc = false
 bench = false
 
+# Fuzz target: exercises `optikos-ffi` slice bounds and UTF-8 / memory safety checks.
 [[bin]]
 name = "ffi_slice_bounds"
 path = "fuzz_targets/ffi_slice_bounds.rs"
@@ -31,6 +43,7 @@ test = false
 doc = false
 bench = false
 
+# Fuzz target: exercises UI tree pruning and deterministic hashing invariants.
 [[bin]]
 name = "tree_prune_hash"
 path = "fuzz_targets/tree_prune_hash.rs"

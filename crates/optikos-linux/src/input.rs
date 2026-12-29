@@ -1,5 +1,10 @@
-//! Tier 2 hardware input synthesis for Linux (X11 `XTEST` via `x11rb`, EWMH window
-//! management, and Wayland portal diagnostic gating, SPEC §6.2.B, §6.3, §10.2.B).
+//! Tier 2 hardware input synthesis for Linux (`X11` `XTEST` via `x11rb`, EWMH window
+//! management, and Wayland session gating).
+//!
+//! Provides cross-platform entry points for pointer movement, clicks, drag-and-drop,
+//! scrolling, keyboard chords, and standalone key transitions. All operations require an
+//! active X11 session on Linux and return explicit errors on Wayland, headless, or
+//! non-Linux hosts.
 
 use optikos_core::action::{KeyCode, ModifierMask, MouseButton, ScrollAmount, ScrollDirection};
 use optikos_core::error::{OptikosError, OptikosResult};
@@ -7,7 +12,16 @@ use optikos_core::geometry::Point;
 
 use crate::display::SessionKind;
 
-/// Checks whether hardware pointer/keyboard synthesis is available in `session`.
+/// Checks whether hardware pointer and keyboard synthesis is available in `session`.
+///
+/// On Linux X11 sessions, probes the X11 `XTEST` extension via `x11_xtest_probe()`.
+/// Returns `false` on Wayland, headless, or non-Linux hosts.
+///
+/// # Inputs
+/// - `session`: Active [`SessionKind`].
+///
+/// # Returns
+/// - `true` if `XTEST` input synthesis is available; `false` otherwise.
 #[must_use]
 pub fn is_hardware_input_available(session: SessionKind) -> bool {
     #[cfg(target_os = "linux")]
@@ -21,6 +35,15 @@ pub fn is_hardware_input_available(session: SessionKind) -> bool {
 }
 
 /// Queries the current physical pointer coordinates `(x, y)` on X11, if available.
+///
+/// On Linux X11 sessions, delegates to `x11_query_pointer()`. Returns `None` on Wayland,
+/// headless, or non-Linux hosts.
+///
+/// # Inputs
+/// - `session`: Active [`SessionKind`].
+///
+/// # Returns
+/// - `Some(Point)` with current root-window coordinates, or `None` if unavailable.
 #[must_use]
 pub fn current_cursor_position(session: SessionKind) -> Option<Point> {
     #[cfg(target_os = "linux")]
@@ -33,7 +56,16 @@ pub fn current_cursor_position(session: SessionKind) -> Option<Point> {
     None
 }
 
-/// Moves the physical mouse cursor to virtual-desktop coordinates `point`.
+/// Moves the physical mouse cursor to virtual-desktop coordinates `point` via X11.
+///
+/// # Inputs
+/// - `session`: Active [`SessionKind`] (must be [`SessionKind::X11`]).
+/// - `point`: Destination virtual-desktop [`Point`].
+///
+/// # Returns
+/// - `Ok(())` on success.
+/// - `Err(OptikosError)` if `session` is not X11, the host is not Linux, or X11 motion
+///   synthesis fails.
 pub fn mouse_move(session: SessionKind, point: Point) -> OptikosResult<()> {
     ensure_x11_session(session, "MouseMove")?;
     #[cfg(target_os = "linux")]
@@ -47,7 +79,25 @@ pub fn mouse_move(session: SessionKind, point: Point) -> OptikosResult<()> {
     }
 }
 
-/// Dispatches physical mouse button click(s) at `point`, optionally restoring the prior cursor.
+/// Dispatches one or more physical mouse button clicks at `point` via X11 `XTEST`,
+/// optionally restoring the prior cursor position afterward.
+///
+/// When `restore_cursor` is `true`, captures the current root pointer position before
+/// moving to `point`. Synthesizes `click_count.max(1)` press/release pairs with `15 ms`
+/// pacing delays and flushes after each event.
+///
+/// # Inputs
+/// - `session`: Active [`SessionKind`] (must be [`SessionKind::X11`]).
+/// - `point`: Target virtual-desktop [`Point`].
+/// - `button`: [`MouseButton`] to click.
+/// - `click_count`: Number of consecutive clicks (floored at `1`).
+/// - `restore_cursor`: When `true`, restores the cursor to its prior position after
+///   clicking.
+///
+/// # Returns
+/// - `Ok(())` on success.
+/// - `Err(OptikosError)` if `session` is not X11, the host is not Linux, or an X11/`XTEST`
+///   call fails.
 pub fn mouse_click_at(
     session: SessionKind,
     point: Point,
@@ -110,7 +160,21 @@ pub fn mouse_click_at(
     }
 }
 
-/// Synthesizes a physical left-button drag from `source` to `destination`.
+/// Synthesizes a physical left-button drag from `source` to `destination` via X11
+/// `XTEST`.
+///
+/// Moves the pointer to `source`, presses button `1`, moves to `destination`, and
+/// releases button `1`, flushing and pausing `15 ms` between steps.
+///
+/// # Inputs
+/// - `session`: Active [`SessionKind`] (must be [`SessionKind::X11`]).
+/// - `source`: Starting [`Point`] where the left button is pressed.
+/// - `destination`: Ending [`Point`] where the left button is released.
+///
+/// # Returns
+/// - `Ok(())` on success.
+/// - `Err(OptikosError)` if `session` is not X11, the host is not Linux, or an X11/`XTEST`
+///   call fails.
 pub fn drag_and_drop(
     session: SessionKind,
     source: Point,
@@ -153,7 +217,22 @@ pub fn drag_and_drop(
     }
 }
 
-/// Synthesizes mouse wheel scroll events in `direction` (`button 4=Up, 5=Down, 6=Left, 7=Right`).
+/// Synthesizes mouse wheel scroll events in `direction` via X11 `XTEST` button events
+/// (`4 = Up`, `5 = Down`, `6 = Left`, `7 = Right`).
+///
+/// Optionally moves the cursor to `target_point` first. Converts `amount` into scroll
+/// notches: `Page` → `5`, `Line` → `1`, `Pixels(px)` → `(px.unsigned_abs() / 40).max(1)`.
+///
+/// # Inputs
+/// - `session`: Active [`SessionKind`] (must be [`SessionKind::X11`]).
+/// - `target_point`: Optional [`Point`] to move the cursor to before scrolling.
+/// - `direction`: [`ScrollDirection`] (`Up`, `Down`, `Left`, `Right`).
+/// - `amount`: [`ScrollAmount`] determining how many wheel notches to emit.
+///
+/// # Returns
+/// - `Ok(())` on success.
+/// - `Err(OptikosError)` if `session` is not X11, the host is not Linux, or an X11/`XTEST`
+///   call fails.
 pub fn scroll_wheel(
     session: SessionKind,
     target_point: Option<Point>,
@@ -211,7 +290,17 @@ pub fn scroll_wheel(
     }
 }
 
-/// Synthesizes a single key press and release with optional modifiers.
+/// Synthesizes a single key press and release with optional modifier keys via X11.
+///
+/// # Inputs
+/// - `session`: Active [`SessionKind`] (must be [`SessionKind::X11`]).
+/// - `modifiers`: [`ModifierMask`] held during the key press.
+/// - `key`: [`KeyCode`] to press and release.
+///
+/// # Returns
+/// - `Ok(())` on success.
+/// - `Err(OptikosError)` if `session` is not X11, the host is not Linux, or key
+///   synthesis fails.
 pub fn key_combo(
     session: SessionKind,
     modifiers: ModifierMask,
@@ -229,7 +318,17 @@ pub fn key_combo(
     }
 }
 
-/// Synthesizes a standalone key-down or key-up transition.
+/// Synthesizes a standalone key-down or key-up transition via X11.
+///
+/// # Inputs
+/// - `session`: Active [`SessionKind`] (must be [`SessionKind::X11`]).
+/// - `key`: [`KeyCode`] to press or release.
+/// - `pressed`: `true` for key-down; `false` for key-up.
+///
+/// # Returns
+/// - `Ok(())` on success.
+/// - `Err(OptikosError)` if `session` is not X11, the host is not Linux, or key
+///   synthesis fails.
 pub fn key_transition(session: SessionKind, key: &KeyCode, pressed: bool) -> OptikosResult<()> {
     ensure_x11_session(session, "KeyTransition")?;
     #[cfg(target_os = "linux")]
@@ -243,7 +342,23 @@ pub fn key_transition(session: SessionKind, key: &KeyCode, pressed: bool) -> Opt
     }
 }
 
-/// Types UTF-8 text via synthetic keystrokes with optional `key_delay_ms` pacing.
+/// Types UTF-8 text via synthetic X11 keystrokes with optional `key_delay_ms` pacing.
+///
+/// When `clear_first` is `true`, sends `Ctrl+A` followed by `Backspace` before typing.
+/// Maps `'\n'` to `KeyCode::Enter`, `'\t'` to `KeyCode::Tab`, and adds
+/// [`ModifierMask::SHIFT`] for ASCII uppercase letters and shifted ASCII symbols.
+/// Clamps `key_delay_ms` to `5..=100` ms between characters.
+///
+/// # Inputs
+/// - `session`: Active [`SessionKind`] (must be [`SessionKind::X11`]).
+/// - `text`: UTF-8 string to type.
+/// - `clear_first`: When `true`, selects all and deletes existing text first.
+/// - `key_delay_ms`: Delay between keystrokes in milliseconds (clamped to `5..=100`).
+///
+/// # Returns
+/// - `Ok(())` on success.
+/// - `Err(OptikosError)` if `session` is not X11, the host is not Linux, or X11 key
+///   synthesis fails.
 pub fn type_unicode_text(
     session: SessionKind,
     text: &str,
@@ -286,8 +401,21 @@ pub fn type_unicode_text(
     }
 }
 
-/// Pastes `text` via the system clipboard (save -> write -> `Ctrl+V` -> restore).
-/// Callers must block this on `Capabilities::PASSWORD` fields (SPEC §6.3).
+/// Pastes `text` via the system clipboard using a save, write, `Ctrl+V`, and restore
+/// sequence.
+///
+/// Callers must block this operation on `Capabilities::PASSWORD` fields. Sleeps `60 ms`
+/// after sending `Ctrl+V` before restoring the previous clipboard contents (if any).
+///
+/// # Inputs
+/// - `session`: Active [`SessionKind`] (must be [`SessionKind::X11`]).
+/// - `text`: Text payload to write to the clipboard and paste.
+/// - `clear_first`: When `true`, sends `Ctrl+A` and `Backspace` before pasting.
+///
+/// # Returns
+/// - `Ok(())` if clipboard write and paste keystrokes succeed.
+/// - `Err(OptikosError)` if `session` is not X11, the host is not Linux, clipboard write
+///   fails, or X11 key synthesis fails.
 pub fn clipboard_paste_text(
     session: SessionKind,
     text: &str,
@@ -324,7 +452,17 @@ pub fn clipboard_paste_text(
     }
 }
 
-/// Activates (raises and focuses) an X11 window via `_NET_ACTIVE_WINDOW`.
+/// Activates (raises and focuses) an X11 window via the `_NET_ACTIVE_WINDOW` EWMH client
+/// message (source indication `2`, pager/direct action).
+///
+/// # Inputs
+/// - `session`: Active [`SessionKind`] (must be [`SessionKind::X11`]).
+/// - `window_id`: Target X11 window handle encoded as `u64`.
+///
+/// # Returns
+/// - `Ok(())` on success.
+/// - `Err(OptikosError)` if `session` is not X11, the handle exceeds `u32`, the host is
+///   not Linux, or sending the client message fails.
 pub fn window_activate(session: SessionKind, window_id: u64) -> OptikosResult<()> {
     ensure_x11_session(session, "ActivateWindow")?;
     #[cfg(target_os = "linux")]
@@ -339,7 +477,17 @@ pub fn window_activate(session: SessionKind, window_id: u64) -> OptikosResult<()
     }
 }
 
-/// Minimizes (iconifies) an X11 window via `WM_CHANGE_STATE` (`IconicState = 3`).
+/// Minimizes (iconifies) an X11 window via the `WM_CHANGE_STATE` client message
+/// (`IconicState = 3`).
+///
+/// # Inputs
+/// - `session`: Active [`SessionKind`] (must be [`SessionKind::X11`]).
+/// - `window_id`: Target X11 window handle encoded as `u64`.
+///
+/// # Returns
+/// - `Ok(())` on success.
+/// - `Err(OptikosError)` if `session` is not X11, the handle exceeds `u32`, the host is
+///   not Linux, or sending the client message fails.
 pub fn window_minimize(session: SessionKind, window_id: u64) -> OptikosResult<()> {
     ensure_x11_session(session, "MinimizeWindow")?;
     #[cfg(target_os = "linux")]
@@ -354,7 +502,17 @@ pub fn window_minimize(session: SessionKind, window_id: u64) -> OptikosResult<()
     }
 }
 
-/// Maximizes an X11 window via `_NET_WM_STATE` (`_NET_WM_STATE_ADD = 1`).
+/// Maximizes an X11 window vertically and horizontally via `_NET_WM_STATE`
+/// (`_NET_WM_STATE_ADD = 1`).
+///
+/// # Inputs
+/// - `session`: Active [`SessionKind`] (must be [`SessionKind::X11`]).
+/// - `window_id`: Target X11 window handle encoded as `u64`.
+///
+/// # Returns
+/// - `Ok(())` on success.
+/// - `Err(OptikosError)` if `session` is not X11, the handle exceeds `u32`, the host is
+///   not Linux, or sending the client message fails.
 pub fn window_maximize(session: SessionKind, window_id: u64) -> OptikosResult<()> {
     ensure_x11_session(session, "MaximizeWindow")?;
     #[cfg(target_os = "linux")]
@@ -369,8 +527,17 @@ pub fn window_maximize(session: SessionKind, window_id: u64) -> OptikosResult<()
     }
 }
 
-/// Restores an X11 window from maximized state via `_NET_WM_STATE` (`_NET_WM_STATE_REMOVE = 0`)
-/// and activates it.
+/// Restores an X11 window from maximized state via `_NET_WM_STATE`
+/// (`_NET_WM_STATE_REMOVE = 0`) and immediately activates it via `_NET_ACTIVE_WINDOW`.
+///
+/// # Inputs
+/// - `session`: Active [`SessionKind`] (must be [`SessionKind::X11`]).
+/// - `window_id`: Target X11 window handle encoded as `u64`.
+///
+/// # Returns
+/// - `Ok(())` on success.
+/// - `Err(OptikosError)` if `session` is not X11, the handle exceeds `u32`, the host is
+///   not Linux, or sending either client message fails.
 pub fn window_restore(session: SessionKind, window_id: u64) -> OptikosResult<()> {
     ensure_x11_session(session, "RestoreWindow")?;
     #[cfg(target_os = "linux")]
@@ -386,7 +553,16 @@ pub fn window_restore(session: SessionKind, window_id: u64) -> OptikosResult<()>
     }
 }
 
-/// Requests closing an X11 window via `_NET_CLOSE_WINDOW`.
+/// Requests closing an X11 window via the `_NET_CLOSE_WINDOW` EWMH client message.
+///
+/// # Inputs
+/// - `session`: Active [`SessionKind`] (must be [`SessionKind::X11`]).
+/// - `window_id`: Target X11 window handle encoded as `u64`.
+///
+/// # Returns
+/// - `Ok(())` on success.
+/// - `Err(OptikosError)` if `session` is not X11, the handle exceeds `u32`, the host is
+///   not Linux, or sending the client message fails.
 pub fn window_close(session: SessionKind, window_id: u64) -> OptikosResult<()> {
     ensure_x11_session(session, "CloseWindow")?;
     #[cfg(target_os = "linux")]
@@ -401,6 +577,16 @@ pub fn window_close(session: SessionKind, window_id: u64) -> OptikosResult<()> {
     }
 }
 
+/// Validates that `session` is [`SessionKind::X11`], returning an actionable
+/// [`OptikosError::UnsupportedOnPlatform`] error on Wayland or headless sessions.
+///
+/// # Inputs
+/// - `session`: Active [`SessionKind`].
+/// - `operation`: Human-readable operation name included in error diagnostics.
+///
+/// # Returns
+/// - `Ok(())` when `session == SessionKind::X11`.
+/// - `Err(OptikosError::UnsupportedOnPlatform)` on Wayland or headless sessions.
 fn ensure_x11_session(session: SessionKind, operation: &str) -> OptikosResult<()> {
     match session {
         SessionKind::X11 => Ok(()),
@@ -417,6 +603,14 @@ fn ensure_x11_session(session: SessionKind, operation: &str) -> OptikosResult<()
     }
 }
 
+/// Constructs an [`OptikosError::UnsupportedOnPlatform`] error for hardware input
+/// calls compiled on non-Linux hosts.
+///
+/// # Inputs
+/// - `operation`: Name of the unsupported input operation.
+///
+/// # Returns
+/// - [`OptikosError::UnsupportedOnPlatform`] referencing `std::env::consts::OS`.
 #[cfg(not(target_os = "linux"))]
 fn unsupported_non_linux(operation: &str) -> OptikosError {
     OptikosError::UnsupportedOnPlatform {
@@ -426,6 +620,15 @@ fn unsupported_non_linux(operation: &str) -> OptikosError {
     }
 }
 
+/// Narrows a `u64` window handle into an X11 `u32` window ID, returning
+/// [`OptikosError::InvalidArgument`] on overflow.
+///
+/// # Inputs
+/// - `window_id`: Window identifier encoded as `u64`.
+///
+/// # Returns
+/// - `Ok(u32)` for valid X11 window IDs.
+/// - `Err(OptikosError::InvalidArgument)` if `window_id > u32::MAX`.
 #[cfg(target_os = "linux")]
 fn x11_window_from_u64(window_id: u64) -> OptikosResult<u32> {
     u32::try_from(window_id).map_err(|_| {
@@ -433,6 +636,19 @@ fn x11_window_from_u64(window_id: u64) -> OptikosResult<u32> {
     })
 }
 
+/// Interns `atom_name` and sends a 32-bit EWMH/ICCCM `ClientMessageEvent` targeting
+/// `window` to the X11 root window with `SUBSTRUCTURE_REDIRECT | SUBSTRUCTURE_NOTIFY`
+/// masks.
+///
+/// # Inputs
+/// - `window`: Target X11 window ID (`u32`).
+/// - `atom_name`: EWMH or ICCCM atom name (for example, `"_NET_ACTIVE_WINDOW"`).
+/// - `data`: Five 32-bit client message payload words.
+///
+/// # Returns
+/// - `Ok(())` after flushing the event to the X11 server.
+/// - `Err(OptikosError::Driver)` if connecting, interning the atom, sending the event,
+///   or flushing fails.
 #[cfg(target_os = "linux")]
 fn x11_ewmh_send_client_message(
     window: u32,
@@ -479,6 +695,18 @@ fn x11_ewmh_send_client_message(
         .map_err(|e| OptikosError::Driver(format!("X11 flush failed: {e}")))
 }
 
+/// Interns `_NET_WM_STATE_MAXIMIZED_VERT` and `_NET_WM_STATE_MAXIMIZED_HORZ` and sends
+/// a `_NET_WM_STATE` client message with the given state `action` (`0` = remove,
+/// `1` = add).
+///
+/// # Inputs
+/// - `window`: Target X11 window ID (`u32`).
+/// - `action`: EWMH state mutation flag (`0` to remove, `1` to add).
+///
+/// # Returns
+/// - `Ok(())` on success.
+/// - `Err(OptikosError::Driver)` if X11 connection, atom interning, or message dispatch
+///   fails.
 #[cfg(target_os = "linux")]
 fn x11_ewmh_set_wm_state(window: u32, action: u32) -> OptikosResult<()> {
     use x11rb::protocol::xproto::ConnectionExt as XprotoExt;
@@ -501,6 +729,14 @@ fn x11_ewmh_set_wm_state(window: u32, action: u32) -> OptikosResult<()> {
     x11_ewmh_send_client_message(window, "_NET_WM_STATE", [action, max_vert, max_horz, 2, 0])
 }
 
+/// Maps a platform-neutral [`MouseButton`] to its X11 button number (`Left = 1`,
+/// `Middle = 2`, `Right = 3`).
+///
+/// # Inputs
+/// - `button`: [`MouseButton`] variant to convert.
+///
+/// # Returns
+/// - X11 button code (`u8`).
 #[cfg(target_os = "linux")]
 fn x11_button_code(button: MouseButton) -> u8 {
     match button {
@@ -510,6 +746,14 @@ fn x11_button_code(button: MouseButton) -> u8 {
     }
 }
 
+/// Returns `true` if `ch` is a US-layout ASCII punctuation symbol that requires holding
+/// `Shift` when synthesized via raw X11 keycodes.
+///
+/// # Inputs
+/// - `ch`: Character to inspect.
+///
+/// # Returns
+/// - `true` for shifted US-layout ASCII symbols; `false` otherwise.
 #[cfg(target_os = "linux")]
 fn is_shifted_ascii_symbol(ch: char) -> bool {
     matches!(
@@ -518,7 +762,18 @@ fn is_shifted_ascii_symbol(ch: char) -> bool {
     )
 }
 
-/// Maps a `KeyCode` to an X11 evdev-offset keycode (`evdev + 8`, standard across Xorg/XWayland).
+/// Maps a [`KeyCode`] to its standard X11 evdev-offset keycode (`evdev + 8`, used across
+/// Xorg and XWayland).
+///
+/// Supports navigation/control keys (`Escape`, `Backspace`, `Tab`, `Enter`, `Space`,
+/// `Home`, `End`, `PageUp`, `PageDown`, arrows, `Delete`), function keys `F1..=F12`,
+/// US-layout ASCII characters (`Char`), and common named aliases (`Named`).
+///
+/// # Inputs
+/// - `key`: [`KeyCode`] to translate.
+///
+/// # Returns
+/// - `Some(u8)` containing the X11 keycode, or `None` if unmapped.
 #[cfg(target_os = "linux")]
 fn keycode_to_x11(key: &KeyCode) -> Option<u8> {
     match key {
@@ -606,6 +861,11 @@ fn keycode_to_x11(key: &KeyCode) -> Option<u8> {
     }
 }
 
+/// Probes whether the active X11 server supports the `XTEST` extension (version 2.2).
+///
+/// # Returns
+/// - `true` if connecting to X11 succeeds and `xtest_get_version(2, 2)` replies; `false`
+///   otherwise.
 #[cfg(target_os = "linux")]
 fn x11_xtest_probe() -> bool {
     use x11rb::protocol::xtest::ConnectionExt as XtestExt;
@@ -618,6 +878,12 @@ fn x11_xtest_probe() -> bool {
         .is_some()
 }
 
+/// Queries the current root-window pointer coordinates `(root_x, root_y)` on the default
+/// X11 screen.
+///
+/// # Returns
+/// - `Some(Point)` with the current pointer coordinates, or `None` if connecting or
+///   querying the pointer fails.
 #[cfg(target_os = "linux")]
 fn x11_query_pointer() -> Option<Point> {
     use x11rb::connection::Connection;
@@ -628,6 +894,16 @@ fn x11_query_pointer() -> Option<Point> {
     Some(Point::new(i32::from(reply.root_x), i32::from(reply.root_y)))
 }
 
+/// Connects to the default X11 display and moves the pointer to `point` via
+/// [`x11_motion_notify_on`].
+///
+/// # Inputs
+/// - `point`: Destination virtual-desktop [`Point`].
+///
+/// # Returns
+/// - `Ok(())` on success.
+/// - `Err(OptikosError::Driver)` if X11 connection, root lookup, or motion synthesis
+///   fails.
 #[cfg(target_os = "linux")]
 fn x11_motion_notify(point: Point) -> OptikosResult<()> {
     use x11rb::connection::Connection;
@@ -642,6 +918,17 @@ fn x11_motion_notify(point: Point) -> OptikosResult<()> {
     x11_motion_notify_on(&conn, root, point)
 }
 
+/// Synthesizes an absolute pointer motion event (`MotionNotify = 6`) on an existing X11
+/// connection, clamping coordinates to `i16::MIN..=i16::MAX`.
+///
+/// # Inputs
+/// - `conn`: Active `x11rb` connection.
+/// - `root`: X11 root window ID.
+/// - `point`: Destination virtual-desktop [`Point`].
+///
+/// # Returns
+/// - `Ok(())` after flushing the `XTEST` request.
+/// - `Err(OptikosError::Driver)` if sending or flushing fails.
 #[cfg(target_os = "linux")]
 fn x11_motion_notify_on(
     conn: &impl x11rb::connection::Connection,
@@ -657,6 +944,17 @@ fn x11_motion_notify_on(
         .map_err(|e| OptikosError::Driver(format!("X11 flush failed: {e}")))
 }
 
+/// Connects to the default X11 display and emits a standalone `KeyPress` (`2`) or
+/// `KeyRelease` (`3`) event via `XTEST`.
+///
+/// # Inputs
+/// - `key`: [`KeyCode`] to press or release.
+/// - `pressed`: `true` for `KeyPress`; `false` for `KeyRelease`.
+///
+/// # Returns
+/// - `Ok(())` after flushing the event.
+/// - `Err(OptikosError::InvalidArgument)` if `key` has no X11 keycode mapping.
+/// - `Err(OptikosError::Driver)` on connection, `XTEST`, or flush failure.
 #[cfg(target_os = "linux")]
 fn x11_send_single_key(key: &KeyCode, pressed: bool) -> OptikosResult<()> {
     use x11rb::connection::Connection;
@@ -672,6 +970,16 @@ fn x11_send_single_key(key: &KeyCode, pressed: bool) -> OptikosResult<()> {
         .map_err(|e| OptikosError::Driver(format!("X11 flush failed: {e}")))
 }
 
+/// Connects to the default X11 display and sends a modifier+key chord via
+/// [`x11_send_key_combo_on`].
+///
+/// # Inputs
+/// - `modifiers`: [`ModifierMask`] held during the keystroke.
+/// - `key`: Primary [`KeyCode`] to tap.
+///
+/// # Returns
+/// - `Ok(())` on success.
+/// - `Err(OptikosError)` on connection failure, unsupported key, or `XTEST` error.
 #[cfg(target_os = "linux")]
 fn x11_send_key_combo(modifiers: ModifierMask, key: &KeyCode) -> OptikosResult<()> {
     let (conn, _) = x11rb::connect(None)
@@ -679,6 +987,21 @@ fn x11_send_key_combo(modifiers: ModifierMask, key: &KeyCode) -> OptikosResult<(
     x11_send_key_combo_on(&conn, modifiers, key)
 }
 
+/// Emits a modifier+key chord on an existing X11 connection using `XTEST`.
+///
+/// Presses modifiers in order (`Control_L = 37`, `Shift_L = 50`, `Alt_L = 64`,
+/// `Super_L = 133`), presses `main_code`, flushes, sleeps `5 ms`, releases `main_code`,
+/// releases modifiers in reverse order, and flushes again.
+///
+/// # Inputs
+/// - `conn`: Active `x11rb` connection.
+/// - `modifiers`: [`ModifierMask`] bitflags specifying held modifiers.
+/// - `key`: Primary [`KeyCode`] to press and release.
+///
+/// # Returns
+/// - `Ok(())` on success.
+/// - `Err(OptikosError::InvalidArgument)` if `key` has no X11 keycode mapping.
+/// - `Err(OptikosError::Driver)` if any `XTEST` call or flush fails.
 #[cfg(target_os = "linux")]
 fn x11_send_key_combo_on(
     conn: &impl x11rb::connection::Connection,
@@ -723,6 +1046,16 @@ fn x11_send_key_combo_on(
         .map_err(|e| OptikosError::Driver(format!("X11 flush failed: {e}")))
 }
 
+/// Reads UTF-8 text from the Linux system clipboard using external CLI helpers.
+///
+/// Tries `wl-paste --no-newline` on Wayland, or `xclip -selection clipboard -o` followed
+/// by `xsel --clipboard --output` on X11.
+///
+/// # Inputs
+/// - `session`: Active [`SessionKind`].
+///
+/// # Returns
+/// - `Some(String)` if a helper exits successfully with valid UTF-8 stdout, or `None`.
 #[cfg(target_os = "linux")]
 fn read_clipboard_linux(session: SessionKind) -> Option<String> {
     use std::process::Command;
@@ -746,6 +1079,19 @@ fn read_clipboard_linux(session: SessionKind) -> Option<String> {
     None
 }
 
+/// Writes UTF-8 `text` to the Linux system clipboard via external CLI helpers.
+///
+/// Tries `wl-copy` on Wayland, or `xclip -selection clipboard -i` followed by
+/// `xsel --clipboard --input` on X11, piping `text` to the helper's stdin.
+///
+/// # Inputs
+/// - `session`: Active [`SessionKind`].
+/// - `text`: UTF-8 string to place on the clipboard.
+///
+/// # Returns
+/// - `Ok(())` when a helper exits with success.
+/// - `Err(OptikosError::Driver)` if no usable clipboard helper is installed or all
+///   attempts fail.
 #[cfg(target_os = "linux")]
 fn write_clipboard_linux(session: SessionKind, text: &str) -> OptikosResult<()> {
     use std::io::Write;

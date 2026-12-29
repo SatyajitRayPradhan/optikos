@@ -1,3 +1,11 @@
+//! Win32 top-level window enumeration, scope resolution, UIPI integrity checks, and
+//! window lifecycle helpers.
+//!
+//! Enumerates desktop windows in front-to-back Z-order via `EnumWindows`, resolves
+//! [`optikos_core::snapshot::CaptureScope`] queries into [`ResolvedWindow`] lists
+//! (automatically including same-process popup and modal windows), and builds
+//! [`optikos_core::node::WindowContext`] metadata descriptors.
+
 use std::collections::HashSet;
 use std::mem::size_of;
 use std::path::Path;
@@ -25,10 +33,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::dpi::{ensure_per_monitor_v2_dpi, rect_to_bounding_box, scale_factor_for_window};
 
-/// Minimum RID corresponding to `SECURITY_MANDATORY_HIGH_RID` (`0x3000`).
+/// Minimum integrity-level RID corresponding to `SECURITY_MANDATORY_HIGH_RID` (`0x3000`).
 const MANDATORY_HIGH_RID: u32 = 0x3000;
 
-/// Resolved Win32 top-level window descriptor paired with its `WindowContext` metadata.
+/// Resolved Win32 top-level window handle paired with its [`WindowContext`] metadata.
 #[derive(Debug, Clone)]
 pub struct ResolvedWindow {
     pub hwnd: HWND,
@@ -36,7 +44,31 @@ pub struct ResolvedWindow {
 }
 
 /// Resolves target top-level `HWND`s matching `scope` in front-to-back Z-order,
-/// automatically including visible popup/modal windows owned by the same process (SPEC §4.1).
+/// automatically including visible popup and modal windows owned by the same process.
+///
+/// Ensures Per-Monitor v2 DPI awareness, enumerates top-level windows via
+/// [`enumerate_top_level_windows`], and filters according to `scope`:
+/// - **`ActiveWindow`**: Matches the root ancestor of the foreground window and any
+///   windows sharing its PID, sorting the primary foreground window first.
+/// - **`Desktop`**: Returns all enumerated windows.
+/// - **`ProcessId(pid)`**: Matches all windows belonging to `pid`.
+/// - **`WindowHandle(raw_id)`**: Validates the handle with `IsWindow` (returning
+///   [`OptikosError::ElementNotFound`] if invalid), then matches it and same-process
+///   windows, synthesizing a context directly if enumeration filtered it out.
+/// - **`AppNameOrTitle(pattern)`**: Performs a case-insensitive substring match against
+///   `process_name` or `title` and includes all windows from matching PIDs.
+/// - **`SubtreeRoot`**: Defaults to the foreground window context when valid.
+///
+/// # Inputs
+/// - `scope`: [`CaptureScope`] selecting which windows to include.
+/// - `include_hidden_windows`: Passed through to [`enumerate_top_level_windows`] to
+///   retain hidden, minimized, or zero-area windows.
+///
+/// # Returns
+/// - `Ok(Vec<ResolvedWindow>)` ordered front-to-back (with the foreground window
+///   first for `ActiveWindow`).
+/// - `Err(OptikosError::ElementNotFound)` if `CaptureScope::WindowHandle` refers to an
+///   invalid Win32 handle.
 pub fn resolve_windows(
     scope: &CaptureScope,
     include_hidden_windows: bool,
@@ -136,7 +168,21 @@ pub fn resolve_windows(
     Ok(matched)
 }
 
-/// Enumerates top-level desktop windows in Z-order (`EnumWindows` iterates front-to-back).
+/// Enumerates top-level desktop windows in front-to-back Z-order using Win32
+/// `EnumWindows`.
+///
+/// When `include_hidden_windows` is `false`, skips:
+/// - Invisible or minimized (`IsIconic`) windows.
+/// - Zero-area background helper windows (`width <= 0 || height <= 0`).
+/// - Unowned, empty-title non-activating tool windows (`WS_EX_TOOLWINDOW` or
+///   `WS_EX_NOACTIVATE`), such as tray/IME ghost frames.
+///
+/// # Inputs
+/// - `include_hidden_windows`: When `true`, bypasses visibility, geometry, and ghost
+///   tool-window filtering.
+///
+/// # Returns
+/// - `Vec<ResolvedWindow>` with sequential `z_order` indices assigned front-to-back.
 #[must_use]
 pub fn enumerate_top_level_windows(include_hidden_windows: bool) -> Vec<ResolvedWindow> {
     struct EnumState {
@@ -202,7 +248,21 @@ pub fn enumerate_top_level_windows(include_hidden_windows: bool) -> Vec<Resolved
     state.results
 }
 
-/// Builds a `WindowContext` snapshot descriptor for `hwnd`.
+/// Builds a [`WindowContext`] snapshot descriptor for Win32 window handle `hwnd`.
+///
+/// Validates `hwnd` with `IsWindow`, resolves its owning PID, reads its bounding
+/// rectangle scaled by [`scale_factor_for_window`], reads the caption via
+/// [`read_window_title`], and looks up the executable name (falling back to
+/// `"pid-<pid>"` if unavailable).
+///
+/// # Inputs
+/// - `hwnd`: Target Win32 window handle.
+/// - `z_order`: Front-to-back Z-order index assigned during enumeration.
+/// - `foreground`: Current foreground `HWND` used to populate `is_focused`.
+///
+/// # Returns
+/// - `Some(WindowContext)` if `hwnd` is valid and has a non-zero PID.
+/// - `None` if `hwnd` is invalid or `GetWindowThreadProcessId` yields `0`.
 #[must_use]
 pub fn build_window_context(hwnd: HWND, z_order: u32, foreground: HWND) -> Option<WindowContext> {
     if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
@@ -238,7 +298,14 @@ pub fn build_window_context(hwnd: HWND, z_order: u32, foreground: HWND) -> Optio
     })
 }
 
-/// Reads the UTF-16 Win32 window caption for `hwnd`.
+/// Reads the UTF-16 Win32 window caption for `hwnd` into an owned UTF-8 `String`.
+///
+/// # Inputs
+/// - `hwnd`: Target Win32 window handle.
+///
+/// # Returns
+/// - The decoded window title, or an empty `String` if the title length is zero or
+///   `GetWindowTextW` copies no characters.
 #[must_use]
 pub fn read_window_title(hwnd: HWND) -> String {
     let len = unsafe { GetWindowTextLengthW(hwnd) };
@@ -255,7 +322,20 @@ pub fn read_window_title(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..slice_len])
 }
 
-/// Queries the normalized executable filename (e.g., `"chrome.exe"`) for `pid`.
+/// Queries the executable filename (e.g., `"chrome.exe"`) for the given process ID
+/// using `QueryFullProcessImageNameW`.
+///
+/// Opens the process with `PROCESS_QUERY_LIMITED_INFORMATION`, reads up to `1024`
+/// UTF-16 code units of the Win32 image path, closes the handle, and returns only the
+/// final path component.
+///
+/// # Inputs
+/// - `pid`: Target Windows process identifier.
+///
+/// # Returns
+/// - `Some(String)` containing the executable filename (UTF-8 lossy if needed).
+/// - `None` if opening the process fails, the query fails or returns empty, or no
+///   valid UTF-8 filename component exists.
 #[must_use]
 pub fn query_process_name(pid: u32) -> Option<String> {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
@@ -286,7 +366,24 @@ pub fn query_process_name(pid: u32) -> Option<String> {
 }
 
 /// Verifies User Interface Privilege Isolation (UIPI) integrity boundaries before
-/// synthesizing input to `target_pid` / `hwnd` (SPEC §8.2.B, §10.1.B).
+/// perceiving or synthesizing input to `target_pid` / `hwnd`.
+///
+/// Returns `Ok(())` immediately for `target_pid == 0` or the current process. Otherwise
+/// compares the current process integrity RID (defaulting to Medium `0x2000`) against
+/// `target_pid`:
+/// - If `target_pid`'s integrity level cannot be queried (e.g., `ACCESS_DENIED` on a
+///   protected/system process) and the caller is below `MANDATORY_HIGH_RID`, returns
+///   [`OptikosError::ElevationBoundaryDenied`].
+/// - If `target_il > self_il`, returns [`OptikosError::ElevationBoundaryDenied`].
+///
+/// # Inputs
+/// - `hwnd`: Target window handle (used to format the error label if denied).
+/// - `target_pid`: Owning process ID of `hwnd`.
+///
+/// # Returns
+/// - `Ok(())` when UIPI permits access.
+/// - `Err(OptikosError::ElevationBoundaryDenied)` when blocked by a higher integrity
+///   level or inaccessible elevated process.
 pub fn check_uipi_access(hwnd: HWND, target_pid: u32) -> OptikosResult<()> {
     if target_pid == 0 {
         return Ok(());
@@ -320,6 +417,17 @@ pub fn check_uipi_access(hwnd: HWND, target_pid: u32) -> OptikosResult<()> {
     Ok(())
 }
 
+/// Builds a human-readable identifier for `hwnd` / `pid` used in UIPI error messages.
+///
+/// Prefers the non-empty window title from [`read_window_title`], falls back to
+/// [`query_process_name`], and finally formats `"pid-<pid>"`.
+///
+/// # Inputs
+/// - `hwnd`: Target Win32 window handle (may be invalid).
+/// - `pid`: Owning process ID.
+///
+/// # Returns
+/// - Best available display label for the window or process.
 fn format_window_label(hwnd: HWND, pid: u32) -> String {
     let title = if !hwnd.is_invalid() {
         read_window_title(hwnd)
@@ -333,6 +441,19 @@ fn format_window_label(hwnd: HWND, pid: u32) -> String {
     }
 }
 
+/// Reads the mandatory integrity-level RID from the primary access token of `pid`.
+///
+/// Opens `pid` with `PROCESS_QUERY_LIMITED_INFORMATION`, opens its token with
+/// `TOKEN_QUERY`, queries `TokenIntegrityLevel` into a dynamically sized buffer, and
+/// returns the final sub-authority RID of `TOKEN_MANDATORY_LABEL.Label.Sid`. Closes
+/// both process and token handles before returning.
+///
+/// # Inputs
+/// - `pid`: Target Windows process ID.
+///
+/// # Returns
+/// - `Some(u32)` containing the integrity RID (e.g., `0x2000` Medium, `0x3000` High).
+/// - `None` if opening the process/token or querying the SID sub-authority fails.
 fn process_integrity_rid(pid: u32) -> Option<u32> {
     let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let mut token_handle = HANDLE::default();
@@ -394,8 +515,24 @@ fn process_integrity_rid(pid: u32) -> Option<u32> {
     rid
 }
 
-/// Restores (if minimized) and brings `hwnd` to the foreground using `AttachThreadInput`
-/// fallback when Windows foreground lock timeouts apply (SPEC §6.4.A).
+/// Restores (if minimized) and brings `hwnd` to the foreground, using a brief
+/// `AttachThreadInput` fallback when Windows foreground-lock timeouts block
+/// `SetForegroundWindow`.
+///
+/// Validates `hwnd` with `IsWindow`, checks UIPI access via [`check_uipi_access`],
+/// calls `ShowWindow(hwnd, SW_RESTORE)` when `IsIconic(hwnd)` is true, calls
+/// `AllowSetForegroundWindow(ASFW_ANY)`, and attempts `SetForegroundWindow(hwnd)`. If
+/// that returns `false`, temporarily attaches the current thread's input queue to
+/// both the foreground and target threads, retries `SetForegroundWindow`, and detaches
+/// afterward.
+///
+/// # Inputs
+/// - `hwnd`: Target top-level Win32 window handle.
+///
+/// # Returns
+/// - `Ok(())` once activation attempts complete.
+/// - `Err(OptikosError::ElementNotFound)` if `hwnd` is invalid.
+/// - `Err(OptikosError::ElevationBoundaryDenied)` if blocked by UIPI.
 pub fn activate_window(hwnd: HWND) -> OptikosResult<()> {
     if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
         return Err(OptikosError::ElementNotFound {
@@ -444,7 +581,21 @@ pub fn activate_window(hwnd: HWND) -> OptikosResult<()> {
     Ok(())
 }
 
-/// Minimizes, maximizes, restores, or closes a top-level `HWND` (SPEC §6.4.A).
+/// Minimizes, maximizes, restores, or requests closing of a top-level `HWND`.
+///
+/// Validates `hwnd` with `IsWindow` and checks UIPI access via [`check_uipi_access`]
+/// before calling `ShowWindow` (`SW_MINIMIZE`, `SW_MAXIMIZE`, `SW_RESTORE`) or posting
+/// `WM_CLOSE` via `PostMessageW`.
+///
+/// # Inputs
+/// - `hwnd`: Target top-level Win32 window handle.
+/// - `action`: [`WindowVisualOp`] describing the desired window state transition.
+///
+/// # Returns
+/// - `Ok(())` once the Win32 request is issued.
+/// - `Err(OptikosError::ElementNotFound)` if `hwnd` is invalid.
+/// - `Err(OptikosError::ElevationBoundaryDenied)` if blocked by UIPI.
+/// - `Err(OptikosError::Driver)` if `PostMessageW(WM_CLOSE)` fails.
 pub fn set_window_visual_state(hwnd: HWND, action: WindowVisualOp) -> OptikosResult<()> {
     if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
         return Err(OptikosError::ElementNotFound {
@@ -477,10 +628,16 @@ pub fn set_window_visual_state(hwnd: HWND, action: WindowVisualOp) -> OptikosRes
     Ok(())
 }
 
+/// Supported top-level Win32 window visual-state operations passed to
+/// [`set_window_visual_state`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowVisualOp {
+    /// Calls `ShowWindow(hwnd, SW_MINIMIZE)`.
     Minimize,
+    /// Calls `ShowWindow(hwnd, SW_MAXIMIZE)`.
     Maximize,
+    /// Calls `ShowWindow(hwnd, SW_RESTORE)`.
     Restore,
+    /// Posts `WM_CLOSE` to `hwnd` via `PostMessageW`.
     Close,
 }
